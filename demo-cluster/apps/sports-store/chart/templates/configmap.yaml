@@ -1,0 +1,25 @@
+# Web app settings that can change without a restart. The app mounts this as
+# files under /etc/sports-store and re-reads them every 10 seconds; the
+# kubelet updates mounted ConfigMaps within about a minute of an edit, so a
+# change here reaches running pods in about a minute.
+# (scenarios/bad-config.sh edits CATALOG_TIMEOUT to simulate a bad config push.)
+#
+# The k8sgpt-detection-pack.io/critical label opts it into change reporting
+# by the autonomous-sre-training k8s-watcher, if that is installed.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "sports-store.fullname" . }}-config
+  labels:
+    {{- include "sports-store.labels" . | nindent 4 }}
+    k8sgpt-detection-pack.io/critical: "true"
+data:
+  {{- if .Values.catalog.enabled }}
+  # Home page product list comes from the catalog service.
+  CATALOG_URL: "http://{{ include "sports-store.fullname" . }}-catalog:{{ .Values.catalog.service.port }}"
+  # How long the app waits for the catalog service before failing the page.
+  CATALOG_TIMEOUT: {{ .Values.catalog.clientTimeout | quote }}
+  {{- else }}
+  # No catalog service: the app reads products from Postgres.
+  CATALOG_URL: ""
+  {{- end }}

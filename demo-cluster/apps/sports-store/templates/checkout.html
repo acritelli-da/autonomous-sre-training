@@ -1,0 +1,75 @@
+{{define "title"}}Summit Sports — Checkout{{end}}
+{{define "content"}}
+{{with .Order}}
+<section class="panel confirm">
+  <h1>🎉 Order #{{.ID}} confirmed</h1>
+  <p>Thanks, {{.CustomerName}}! A (pretend) confirmation is on its way to <strong>{{.Email}}</strong>.</p>
+  <table class="lines">
+    <thead><tr><th>Item</th><th>Qty</th><th>Price</th><th>Subtotal</th></tr></thead>
+    <tbody>
+    {{range .Items}}
+      <tr><td>{{.ProductName}}</td><td>{{.Quantity}}</td><td>{{money .UnitPriceCents}}</td><td>{{money .SubtotalCents}}</td></tr>
+    {{end}}
+    </tbody>
+    <tfoot><tr><td colspan="3">Total</td><td>{{money .TotalCents}}</td></tr></tfoot>
+  </table>
+  <p class="muted">Shipping to:<br>{{.ShippingAddress}}</p>
+  <a class="button" href="/">Keep shopping</a>
+</section>
+{{else}}
+<h1>Checkout</h1>
+{{with .Error}}<div class="error">⚠️ {{.}}</div>{{end}}
+
+{{if .Cart.Lines}}
+<div class="checkout">
+  <section class="panel">
+    <h2>Your cart</h2>
+    <table class="lines">
+      <thead><tr><th>Item</th><th>Qty</th><th>Price</th><th>Subtotal</th><th></th></tr></thead>
+      <tbody>
+      {{range .Cart.Lines}}
+        <tr>
+          <td>{{.Product.Emoji}} {{.Product.Name}}
+            {{if .OverStock}}<div class="warn">Only {{.Product.Stock}} available</div>{{end}}</td>
+          <td>
+            <form method="post" action="/cart/update" class="qty-form">
+              <input type="hidden" name="product_id" value="{{.Product.ID}}">
+              <input type="number" name="quantity" value="{{.Quantity}}" min="0" max="99" aria-label="Quantity">
+              <button type="submit" class="small">Update</button>
+            </form>
+          </td>
+          <td>{{money .Product.PriceCents}}</td>
+          <td>{{money .SubtotalCents}}</td>
+          <td>
+            <form method="post" action="/cart/update">
+              <input type="hidden" name="product_id" value="{{.Product.ID}}">
+              <input type="hidden" name="quantity" value="0">
+              <button type="submit" class="link" aria-label="Remove {{.Product.Name}}">Remove</button>
+            </form>
+          </td>
+        </tr>
+      {{end}}
+      </tbody>
+      <tfoot><tr><td colspan="3">Total</td><td colspan="2">{{money .Cart.TotalCents}}</td></tr></tfoot>
+    </table>
+  </section>
+
+  <section class="panel">
+    <h2>Shipping details</h2>
+    <form method="post" action="/checkout" class="details">
+      <label>Full name <input name="name" required value="{{.Form.Name}}" autocomplete="name"></label>
+      <label>Email <input name="email" type="email" required value="{{.Form.Email}}" autocomplete="email"></label>
+      <label>Shipping address <textarea name="address" rows="3" required autocomplete="street-address">{{.Form.Address}}</textarea></label>
+      <p class="muted">No payment needed — this is a demo.</p>
+      <button type="submit">Place order · {{money .Cart.TotalCents}}</button>
+    </form>
+  </section>
+</div>
+{{else}}
+<section class="panel empty">
+  <p>Your cart is empty.</p>
+  <a class="button" href="/">Browse products</a>
+</section>
+{{end}}
+{{end}}
+{{end}}

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Bring up the demo cluster end to end: a kind (or k3d) cluster with the
-# sample apps, kube-prometheus-stack (Prometheus + Alertmanager), Perses
-# dashboards, the K8sGPT operator and the watcher. Idempotent: safe to re-run against an existing
+# Bring up the demo cluster end to end: a kind (or k3d) cluster with
+# kube-prometheus-stack (Prometheus + Alertmanager), Perses dashboards, the
+# CloudNativePG operator, the sports-store demo app (apps/sports-store: web
+# app, catalog service, Valkey, a 3-instance Postgres cluster and a load
+# generator), the K8sGPT operator and the watcher. Idempotent: safe to re-run against an existing
 # cluster.
 #
 # Settings come from demo-cluster/.env, which is optional (see .env.example):
@@ -32,6 +34,7 @@ KIND_NODE_IMAGE="${KIND_NODE_IMAGE-kindest/node:v1.37.0@sha256:a1ed56cfb0e7b9358
 METRICS_SERVER_VERSION="v0.9.0"
 KUBE_PROMETHEUS_STACK_VERSION="91.9.0"
 PERSES_CHART_VERSION="0.24.0"   # Perses v0.55.0
+CNPG_CHART_VERSION="0.29.2"     # CloudNativePG operator 1.30
 K8SGPT_OPERATOR_VERSION="0.2.29"
 # Tag of ghcr.io/k8sgpt-ai/k8sgpt, the image the operator runs (set in the CR).
 # shellcheck disable=SC2034  # read through ${!var} in do_k8sgpt
@@ -48,6 +51,10 @@ set_kind_provider
 NS_APPS="demo-apps"
 NS_MON="monitoring"
 NS_K8SGPT="k8sgpt-system"
+NS_CNPG="cnpg-system"
+APP_RELEASE="sports-store"
+APP_CHART="$DEMO_DIR/apps/sports-store/chart"
+APP_IMAGE="localhost/sports-store:demo"
 WATCHER_RELEASE="k8s-watcher"
 # Local images are named localhost/NAME, as podman names them; the manifests
 # and helm/watcher-values.yaml use the same names.
@@ -227,7 +234,7 @@ do_metrics_server() {
     demo_kubectl -n kube-system rollout status deploy/metrics-server --timeout=120s
     return
   fi
-  # metrics-server backs `kubectl top` and scripts/leak-progress.sh. kind's
+  # metrics-server backs `kubectl top`. kind's
   # kubelets use self-signed certs, so --kubelet-insecure-tls is mandatory.
   demo_kubectl apply -f \
     "https://github.com/kubernetes-sigs/metrics-server/releases/download/${METRICS_SERVER_VERSION}/components.yaml"
@@ -242,36 +249,59 @@ do_metrics_server() {
 }
 
 do_build_images() {
-  container_cli build -q -t localhost/payments-api:demo manifests/payments-api/
-  container_cli build -q -t localhost/recommend-svc:demo manifests/recommend-svc/
-  load_images localhost/payments-api:demo localhost/recommend-svc:demo
+  # One image holds both programs: the web app (/sports-store) and the
+  # catalog service (/catalog).
+  container_cli build -q -t "$APP_IMAGE" apps/sports-store/
+  load_images "$APP_IMAGE"
 }
 
-do_deploy_apps() {
-  demo_kubectl apply -f manifests/payments-api/deployment.yaml
-  demo_kubectl apply -f manifests/recommend-svc/deployment.yaml
-  demo_kubectl apply -f manifests/catalog-svc/deployment.yaml
-  demo_kubectl apply -f manifests/loadgen/deployment.yaml
-  # A re-run right after the OOMKill demo finds payments-api in its restart
-  # back-off (up to 5 minutes), so the rollout waits below would time out;
-  # with the loop still running, every new pod is OOMKilled again. Stop the
-  # loop and replace any crash-looping pod, as soft-reset.sh does.
-  if stop_pidfile "$OOM_LOOP_PIDFILE" "$OOM_LOOP_MATCH"; then
-    echo "stopped the OOMKill loop"
+do_cnpg_operator() {
+  # Its own release: the chart ships the CRDs as regular templates, so a
+  # Cluster resource can't be created in the same release.
+  demo_helm upgrade --install cnpg cloudnative-pg \
+    --repo https://cloudnative-pg.github.io/charts \
+    --version "$CNPG_CHART_VERSION" \
+    --namespace "$NS_CNPG" --create-namespace \
+    --wait --timeout 5m
+}
+
+do_deploy_app() {
+  # The chart's dependencies: the CloudNativePG "cluster" chart and the
+  # official Valkey chart (versions pinned in Chart.lock).
+  demo_helm repo add cnpg https://cloudnative-pg.github.io/charts --force-update
+  demo_helm repo add valkey https://valkey.io/valkey-helm/ --force-update
+  demo_helm dependency build "$APP_CHART"
+
+  local upgrading=0
+  if demo_helm -n "$NS_APPS" status "$APP_RELEASE" >/dev/null 2>&1; then
+    upgrading=1
   fi
-  local app
-  for app in payments-api recommend-svc catalog-svc loadgen; do
-    if demo_kubectl -n "$NS_APPS" get pods -l "app=$app" \
-         -o jsonpath='{.items[*].status.containerStatuses[*].state.waiting.reason}' |
-         grep -q CrashLoopBackOff; then
-      echo "$app is in CrashLoopBackOff: replacing its pod"
-      demo_kubectl -n "$NS_APPS" rollout restart "deploy/$app"
-    fi
+  # No --wait: on a re-run a pod left crash-looping by a failure scenario
+  # would hold it until the timeout. The waits below replace it.
+  demo_helm upgrade --install "$APP_RELEASE" "$APP_CHART" \
+    --namespace "$NS_APPS" \
+    -f helm/sports-store-values.yaml
+
+  # The image was rebuilt under the same tag, so on an upgrade Helm sees no
+  # pod-spec change: restart the app's pods to run the new image. This also
+  # replaces any pod a failure scenario left crash-looping.
+  if [[ $upgrading -eq 1 ]]; then
+    demo_kubectl -n "$NS_APPS" rollout restart \
+      "deploy/$APP_RELEASE" "deploy/$APP_RELEASE-catalog" "deploy/$APP_RELEASE-loadgen"
+  fi
+
+  # Postgres first: the app's pods only turn Ready once they reach it. On a
+  # first run this includes pulling the Postgres image.
+  local i
+  for i in $(seq 1 60); do
+    demo_kubectl -n "$NS_APPS" get cluster "$APP_RELEASE-db" >/dev/null 2>&1 && break
+    sleep 2
   done
-  demo_kubectl -n "$NS_APPS" rollout status deploy/payments-api  --timeout=120s
-  demo_kubectl -n "$NS_APPS" rollout status deploy/recommend-svc --timeout=120s
-  demo_kubectl -n "$NS_APPS" rollout status deploy/catalog-svc   --timeout=120s
-  demo_kubectl -n "$NS_APPS" rollout status deploy/loadgen       --timeout=60s
+  demo_kubectl -n "$NS_APPS" wait --for=condition=Ready "cluster/$APP_RELEASE-db" --timeout=10m
+  local d
+  for d in "$APP_RELEASE-db-pooler-rw" "$APP_RELEASE-valkey" "$APP_RELEASE-catalog" "$APP_RELEASE" "$APP_RELEASE-loadgen"; do
+    demo_kubectl -n "$NS_APPS" rollout status "deploy/$d" --timeout=5m
+  done
 }
 
 do_prometheus_stack() {
@@ -287,11 +317,6 @@ do_prometheus_stack() {
     -f helm/prometheus-stack-values.yaml \
     ${slack_values[@]+"${slack_values[@]}"} \
     --wait --timeout 10m
-}
-
-do_servicemonitors() {
-  demo_kubectl apply -f manifests/payments-api/servicemonitor.yaml
-  demo_kubectl apply -f manifests/recommend-svc/servicemonitor.yaml
 }
 
 do_perses() {
@@ -485,6 +510,7 @@ do_smoke_test() {
   # Fail loudly if any pod in the demo's namespaces is stuck on
   # ImagePullBackOff / CrashLoopBackOff / long-Pending.
   "$SCRIPT_DIR/check-pods.sh" "$NS_APPS"    "" 60
+  "$SCRIPT_DIR/check-pods.sh" "$NS_CNPG"    "" 60
   "$SCRIPT_DIR/check-pods.sh" "$NS_K8SGPT"  "" 60
   "$SCRIPT_DIR/check-pods.sh" "$NS_MON"     "" 60
 }
@@ -499,12 +525,12 @@ echo
 step "$CLUSTER_PROVIDER cluster"       do_cluster
 step "namespaces"                     do_namespaces
 step "metrics-server"                 do_metrics_server
-step "build + load sample images"     do_build_images
-step "deploy sample apps + loadgen"   do_deploy_apps
+step "build + load app image"        do_build_images
 step "kube-prometheus-stack"          do_prometheus_stack
-step "ServiceMonitors"                do_servicemonitors
 step "Perses"                         do_perses
 step "Perses dashboard"               do_dashboard
+step "CloudNativePG operator"         do_cnpg_operator
+step "sports-store app + Postgres"    do_deploy_app
 step "K8sGPT operator"                do_k8sgpt_operator
 if [[ -n "$SLACK_WEBHOOK_URL" ]]; then
   step "Slack relay + probe"          do_slack
@@ -547,10 +573,16 @@ doesn't matter.
 Verify:
 $VERIFY
 
-Trigger an incident:
-  ${RUN}./scripts/trigger-oomkill.sh        (stop: --stop)
-  ${RUN}./scripts/trigger-leak.sh           (stop: --off)
-  ${RUN}./scripts/trigger-slowleak.sh       (same leak, slower; stop: --off)
+Open the store (another terminal):
+  $KC -n $NS_APPS port-forward svc/$APP_RELEASE 8081:80
+  then http://localhost:8081
+
+Run a failure scenario (undo each with --revert):
+  ${RUN}./scenarios/oomkill.sh        one app pod OOMKilled, then CrashLoopBackOff
+  ${RUN}./scenarios/slow-leak.sh      slow memory leak in the catalog service
+  ${RUN}./scenarios/bad-config.sh     bad value pushed to the app's ConfigMap
+  ${RUN}./scenarios/cache-outage.sh   slow Postgres reads with the cache gone
+  ${RUN}./scenarios/bad-db-secret.sh  database password rotated under the app
 
 See what K8sGPT and the watcher found:
   $KC -n $NS_K8SGPT get results

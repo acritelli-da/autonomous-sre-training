@@ -69,6 +69,6 @@ echo -n "$bad"
 echo
 echo "  Hint: look at the pod's events and logs, e.g."
 echo "    kubectl --context $KUBE_CONTEXT -n $NS describe pod <name>"
-echo "  ImagePullBackOff on a locally built image (payments-api, recommend-svc,"
+echo "  ImagePullBackOff or ErrImageNeverPull on a locally built image (sports-store,"
 echo "  k8s-watcher) means it was not loaded into the cluster: re-run ${RUN_PREFIX}./scripts/up.sh."
 exit 1

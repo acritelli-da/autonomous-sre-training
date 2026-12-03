@@ -13,7 +13,9 @@ controllerManager:
 
 serviceMonitor:
   enabled: true
-  # release label is what kube-prometheus-stack's Prometheus selects on.
-  # Without it, Prometheus would ignore the K8sGPT operator's metrics.
+  # release label is what kube-prometheus-stack's Prometheus selects on by
+  # default. helm/prometheus-stack-values.yaml now picks up every
+  # ServiceMonitor, so the label is no longer required; it is kept so the
+  # monitor still works with a stock Prometheus.
   additionalLabels:
     release: prometheus-stack

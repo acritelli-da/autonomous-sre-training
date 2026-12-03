@@ -4,9 +4,9 @@
 # (kind or k3d) cluster named $CLUSTER_NAME (default demo-cluster).
 #
 # What it does:
-#   1. Stop the slow leak and the OOMKill loop
-#   2. Replace payments-api (restart count and back-off start from zero)
-#      and recommend-svc (memory back to baseline)
+#   1. Revert every failure scenario that is active (scenarios/*.sh --revert)
+#   2. Replace the web app and catalog pods (restart counts and back-off
+#      start from zero, memory back to baseline)
 #   3. Restart Prometheus (wipes its TSDB, so Perses graphs start flat)
 #   4. Restart slack-relay, if Slack is on, so it forgets what it posted
 #   5. Restart the watcher, so it forgets what it reported
@@ -23,6 +23,8 @@ load_env
 require_demo_cluster
 
 NS_APPS="demo-apps"
+APP_RELEASE="sports-store"
+SCENARIOS_DIR="$DEMO_DIR/scenarios"
 NS_K8SGPT="k8sgpt-system"
 NS_MON="monitoring"
 WATCHER_RELEASE="k8s-watcher"
@@ -77,20 +79,30 @@ deploy_state() {
 
 echo "=== soft reset of '$CLUSTER_NAME' ==="
 
-echo "  1. stop the slow leak and the OOMKill loop"
-try "stop the slow leak" "$SCRIPT_DIR/trigger-slowleak.sh" --off
-try "stop the OOMKill loop" "$SCRIPT_DIR/trigger-oomkill.sh" --stop
+# revert_scenario NAME: run scenarios/NAME.sh --revert. A scenario that
+# isn't active says it has "nothing to revert"; that counts as done.
+revert_scenario() {
+  local out rc=0
+  out="$("$SCENARIOS_DIR/$1.sh" --revert 2>&1)" || rc=$?
+  printf '%s\n' "$out"
+  [[ $rc -eq 0 || "$out" == *"nothing to revert"* ]]
+}
 
-echo "  2. replace payments-api and recommend-svc"
-# Each OOMKill run crashes payments-api again, and the kubelet's restart
-# back-off grows with the restart count (up to 5 minutes). A pod carrying
-# dozens of restarts from earlier runs comes back in long, irregular
-# windows; K8sGPT catches it running in one of them, drops its Result and
-# reports it again on the next crash. A fresh pod starts from zero.
-try "replace payments-api and recommend-svc" \
-  demo_kubectl -n "$NS_APPS" rollout restart deploy/payments-api deploy/recommend-svc
-try "payments-api rollout" demo_kubectl -n "$NS_APPS" rollout status deploy/payments-api --timeout=120s
-try "recommend-svc rollout" demo_kubectl -n "$NS_APPS" rollout status deploy/recommend-svc --timeout=120s
+echo "  1. revert active failure scenarios"
+for scenario in oomkill slow-leak bad-config cache-outage bad-db-secret; do
+  try "revert $scenario" revert_scenario "$scenario"
+done
+
+echo "  2. replace the web app and catalog pods"
+# A failure scenario leaves restart counts behind, and the kubelet's restart
+# back-off grows with them (up to 5 minutes). A pod carrying restarts from
+# earlier runs comes back in long, irregular windows; K8sGPT catches it
+# running in one of them, drops its Result and reports it again on the next
+# crash. Fresh pods start from zero, with memory back at baseline.
+try "replace app and catalog pods" \
+  demo_kubectl -n "$NS_APPS" rollout restart "deploy/$APP_RELEASE" "deploy/$APP_RELEASE-catalog"
+try "app rollout" demo_kubectl -n "$NS_APPS" rollout status "deploy/$APP_RELEASE" --timeout=180s
+try "catalog rollout" demo_kubectl -n "$NS_APPS" rollout status "deploy/$APP_RELEASE-catalog" --timeout=180s
 
 echo "  3. restart Prometheus (wipe TSDB)"
 try "restart Prometheus" \

@@ -2,3 +2,5 @@
 *.log
 # PID files and logs of background helpers and up.sh runs.
 .run/
+# Helm chart dependencies, fetched by up.sh (helm dependency build).
+apps/sports-store/chart/charts/

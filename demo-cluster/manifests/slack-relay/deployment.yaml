@@ -10,7 +10,7 @@
 #        message vs. last-termination message).
 #    One OOMKill loop produced four posts. The relay forwards only the first
 #    post per headline (the headline names the object, e.g. "K8sGPT analysis
-#    of the Pod demo-apps/payments-api-...") and drops repeats until that
+#    of the Pod demo-apps/sports-store-...") and drops repeats until that
 #    headline has been quiet for DEDUPE_SECONDS: each dropped repeat restarts
 #    the window, so a fault that stays live is posted once, not once per
 #    window. It answers 200 for the posts it drops so the operator treats
@@ -24,8 +24,8 @@
 #    exist when the relay starts are not posted.
 #
 # 3. Formats Alertmanager's webhook (POST /alertmanager) for Slack. With Slack
-#    on, Alertmanager sends DemoContainerOOMKilled here; see
-#    helm/alertmanager-slack-values.yaml.
+#    on, Alertmanager sends SportsStoreMemoryGrowing and
+#    SportsStoreContainerOOMKilled here; see helm/alertmanager-slack-values.yaml.
 #
 # Only the operator posts through the HTTP side's dedupe: the k8sgpt-slack-relay
 # secret holds this service's URL and the K8sGPT CR's sink reads that

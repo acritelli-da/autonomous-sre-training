@@ -1,0 +1,147 @@
+{{- if .Values.catalog.enabled }}
+{{- $db := include "sports-store.dbName" . -}}
+{{- $name := printf "%s-catalog" (include "sports-store.fullname" .) -}}
+# Product catalog service: GET /products, cached in Valkey (cmd/catalog).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "sports-store.catalogLabels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.catalog.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "sports-store.catalogSelectorLabels" . | nindent 6 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        {{- include "sports-store.catalogSelectorLabels" . | nindent 8 }}
+    spec:
+      {{- with .Values.app.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: catalog
+          image: "{{ .Values.app.image.repository }}:{{ .Values.app.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.app.image.pullPolicy }}
+          command: ["/catalog"]
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: LISTEN_ADDR
+              value: ":8080"
+            {{- if .Values.valkey.enabled }}
+            - name: VALKEY_ADDR
+              value: "{{ .Values.valkey.fullnameOverride }}:6379"
+            {{- end }}
+            - name: CACHE_TTL
+              value: {{ .Values.catalog.cacheTTL | quote }}
+            - name: DB_MAX_CONNS
+              value: {{ .Values.catalog.dbMaxConns | quote }}
+            # Same database credentials as the app (CNPG's app-owner secret).
+            - name: PGHOST
+              value: {{ include "sports-store.dbHost" . | quote }}
+            - name: PGPORT
+              value: "5432"
+            - name: PGDATABASE
+              valueFrom:
+                secretKeyRef: { name: {{ $db }}-app, key: dbname }
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef: { name: {{ $db }}-app, key: username }
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ $db }}-app, key: password }
+            - name: PGSSLMODE
+              value: {{ .Values.app.sslMode | quote }}
+          startupProbe:
+            httpGet: { path: /livez, port: http }
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: { path: /livez, port: http }
+            periodSeconds: 10
+          # Postgres only: a Valkey outage degrades the catalog to uncached
+          # reads but must not take it out of service.
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+            failureThreshold: 2
+          resources:
+            {{- toYaml .Values.catalog.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "sports-store.catalogSelectorLabels" . | nindent 20 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "sports-store.catalogLabels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "sports-store.catalogSelectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.catalog.service.port }}
+      targetPort: http
+{{- if .Values.catalog.podDisruptionBudget.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "sports-store.catalogLabels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.catalog.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "sports-store.catalogSelectorLabels" . | nindent 6 }}
+{{- end }}
+{{- if and .Values.monitoring.enabled (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/ServiceMonitor") }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "sports-store.catalogLabels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "sports-store.catalogSelectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.monitoring.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.monitoring.serviceMonitor.scrapeTimeout }}
+{{- end }}
+{{- end }}

@@ -24,5 +24,7 @@ image:
 # release name), so Prometheus scrapes the watcher.
 serviceMonitor:
   enabled: true
+  # Not required with helm/prometheus-stack-values.yaml (it picks up every
+  # ServiceMonitor), but lets a stock kube-prometheus-stack find it too.
   labels:
     release: prometheus-stack

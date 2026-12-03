@@ -1,0 +1,10 @@
+# Values for the sports-store chart (apps/sports-store/chart), installed into
+# demo-apps by scripts/up.sh. Everything not set here uses the chart's
+# defaults: 2 web app pods, 2 catalog pods, Valkey, a 3-instance
+# CloudNativePG Postgres cluster with PgBouncer, and the load generator.
+app:
+  image:
+    # Built by up.sh and loaded into the cluster's nodes; never pulled.
+    repository: localhost/sports-store
+    tag: demo
+    pullPolicy: Never

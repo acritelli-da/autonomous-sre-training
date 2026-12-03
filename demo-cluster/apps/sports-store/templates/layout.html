@@ -1,0 +1,19 @@
+{{define "layout"}}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{block "title" .}}Summit Sports{{end}}</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">🏔️ Summit Sports</a>
+    <a class="cart-link" href="/checkout">🛒 Cart <span class="badge">{{.Cart.ItemCount}}</span></a>
+  </header>
+  <main>
+    {{block "content" .}}{{end}}
+  </main>
+  <footer>Demo store — no real payments are processed.</footer>
+</body>
+</html>{{end}}

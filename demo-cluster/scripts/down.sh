@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Tear down everything up.sh and the trigger scripts start: the Perses
-# port-forward, a running OOMKill loop (trigger-oomkill.sh), and the
+# Tear down everything up.sh starts: the Perses port-forward and the
 # cluster itself.
 #
 # Deletes only the $CLUSTER_PROVIDER (kind or k3d) cluster named
@@ -18,13 +17,10 @@ load_env
 
 set_kind_provider
 
-# Background helpers first, so none of them is left pointing at a cluster
-# that no longer exists.
+# The port-forward first, so it isn't left pointing at a cluster that no
+# longer exists.
 if stop_pidfile "$PERSES_PF_PIDFILE" "$PERSES_PF_MATCH"; then
   echo "stopped the Perses port-forward"
-fi
-if stop_pidfile "$OOM_LOOP_PIDFILE" "$OOM_LOOP_MATCH"; then
-  echo "stopped the OOMKill loop"
 fi
 
 if ! cluster_exists; then

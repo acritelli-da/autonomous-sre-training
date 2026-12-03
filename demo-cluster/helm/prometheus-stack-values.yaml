@@ -21,9 +21,17 @@ prometheus:
       limits:
         memory: 768Mi
         cpu: 750m
-    # The demo apps are scraped through their ServiceMonitors
-    # (manifests/*/servicemonitor.yaml); pod memory comes from cAdvisor and
+    # Pick up every ServiceMonitor, PodMonitor and PrometheusRule in the
+    # cluster, not only ones labelled release=prometheus-stack. The
+    # sports-store chart (apps/sports-store/chart) and its CloudNativePG and
+    # Valkey subcharts create theirs in demo-apps without that label: the
+    # app, catalog, Valkey, Postgres and PgBouncer metrics, and the app's and
+    # CloudNativePG's alert rules. Pod memory comes from cAdvisor and
     # kube-state-metrics.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    probeSelectorNilUsesHelmValues: false
 
 alertmanager:
   alertmanagerSpec:
@@ -47,23 +55,7 @@ kubeProxy:
 kubeEtcd:
   enabled: false
 
-# Fires within seconds of an OOMKill in demo-apps, minutes before K8sGPT
-# reports the pod (its Pod analyzer waits for CrashLoopBackOff). It stays
-# firing while the container keeps being OOMKilled at least every 10
-# minutes, so a crash loop is one alert. With Slack on, Alertmanager posts it
-# through slack-relay (helm/alertmanager-slack-values.yaml).
-additionalPrometheusRulesMap:
-  demo-oomkill:
-    groups:
-    - name: demo-apps
-      rules:
-      - alert: DemoContainerOOMKilled
-        expr: |
-          increase(kube_pod_container_status_restarts_total{namespace="demo-apps"}[10m]) > 0
-          and on (namespace, pod, container)
-          kube_pod_container_status_last_terminated_reason{namespace="demo-apps", reason="OOMKilled"} == 1
-        labels:
-          severity: warning
-        annotations:
-          summary: Container {{ $labels.container }} in {{ $labels.namespace }}/{{ $labels.pod }} was OOMKilled
-          description: The container went past its memory limit and the kernel killed it; the kubelet restarts it.
+# The demo's alert rules ship with the sports-store chart
+# (apps/sports-store/chart/templates/alerts.yaml: SportsStoreMemoryGrowing,
+# SportsStoreMemoryNearLimit, SportsStoreContainerOOMKilled,
+# SportsStorePodCrashLooping) and with CloudNativePG's cluster chart.

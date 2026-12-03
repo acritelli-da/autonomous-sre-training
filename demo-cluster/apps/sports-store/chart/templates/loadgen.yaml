@@ -1,0 +1,86 @@
+{{- if .Values.loadgen.enabled }}
+# Synthetic shoppers: LOADGEN_WORKERS parallel loops that browse, add to
+# cart, occasionally hit a missing page, and check out. Each shopper starts
+# a fresh cart (cookie jar) after checking out. See values.yaml "loadgen".
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "sports-store.fullname" . }}-loadgen
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: loadgen
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: loadgen
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ .Chart.Name }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: loadgen
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: loadgen
+          image: {{ .Values.loadgen.image }}
+          env:
+            - name: URL
+              value: "http://{{ include "sports-store.fullname" . }}:{{ .Values.app.service.port }}"
+            - name: WORKERS
+              value: {{ .Values.loadgen.workers | quote }}
+            - name: INTERVAL
+              value: {{ .Values.loadgen.interval | quote }}
+            - name: ADD_EVERY
+              value: {{ .Values.loadgen.addEvery | quote }}
+            - name: ORDER_EVERY
+              value: {{ .Values.loadgen.orderEvery | quote }}
+            - name: PRODUCTS
+              value: {{ .Values.loadgen.products | quote }}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              shopper() {
+                w=$1; jar=/tmp/jar.$w; i=0
+                RANDOM=$((w * 7919))   # different product picks per worker
+                set -- $PRODUCTS
+                while true; do
+                  i=$((i + 1))
+                  curl -s -o /dev/null -m 5 -b "$jar" -c "$jar" "$URL/"
+                  if [ $((i % ADD_EVERY)) -eq 0 ]; then
+                    eval "product=\${$(( (RANDOM % $#) + 1 ))}"
+                    curl -s -o /dev/null -m 5 -b "$jar" -c "$jar" -d "product_id=$product" -d quantity=1 "$URL/cart/add"
+                    curl -s -o /dev/null -m 5 -b "$jar" -c "$jar" "$URL/checkout"
+                  fi
+                  if [ $((i % 37)) -eq 0 ]; then
+                    curl -s -o /dev/null -m 5 "$URL/no-such-page"
+                  fi
+                  if [ $((i % ORDER_EVERY)) -eq 0 ]; then
+                    curl -s -o /dev/null -m 5 -b "$jar" -c "$jar" \
+                      --data-urlencode "name=Load Gen $w" --data-urlencode "email=loadgen$w@example.com" \
+                      --data-urlencode "address=$w Synthetic Way" "$URL/checkout"
+                    rm -f "$jar"
+                  fi
+                  sleep "$INTERVAL"
+                done
+              }
+              n=1
+              while [ "$n" -le "$WORKERS" ]; do
+                shopper "$n" &
+                n=$((n + 1))
+              done
+              wait
+          resources:
+            {{- toYaml .Values.loadgen.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+{{- end }}

@@ -1,0 +1,9 @@
+dependencies:
+- name: cluster
+  repository: https://cloudnative-pg.github.io/charts
+  version: 0.9.0
+- name: valkey
+  repository: https://valkey.io/valkey-helm/
+  version: 1.0.0
+digest: sha256:545c6c61cf81f22b2933d428f63f41be3a3cd9f5a34e06acdb14b26350ea2031
+generated: "2026-11-30T15:05:48.201292-05:00"

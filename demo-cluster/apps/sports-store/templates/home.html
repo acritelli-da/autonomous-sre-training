@@ -1,0 +1,35 @@
+{{define "title"}}Summit Sports — Shop{{end}}
+{{define "content"}}
+<section class="hero">
+  <h1>Gear up for game day</h1>
+  <p>Everything you need for the court, field, rink and trail.</p>
+</section>
+
+{{with .Flash}}<div class="flash">✅ {{.}} <a href="/checkout">Go to checkout →</a></div>{{end}}
+
+{{range .Categories}}
+<section class="category">
+  <h2>{{.Name}}</h2>
+  <div class="grid">
+    {{range .Products}}
+    <article class="card" id="p{{.ID}}">
+      <div class="thumb">{{.Emoji}}</div>
+      <div class="card-body">
+        <h3>{{.Name}}</h3>
+        <p class="desc">{{.Description}}</p>
+        <div class="meta">
+          <span class="price">{{money .PriceCents}}</span>
+          {{if gt .Stock 0}}<span class="stock">{{.Stock}} in stock</span>{{else}}<span class="stock out">Sold out</span>{{end}}
+        </div>
+        <form method="post" action="/cart/add" class="add-form">
+          <input type="hidden" name="product_id" value="{{.ID}}">
+          <input type="number" name="quantity" value="1" min="1" max="99" aria-label="Quantity">
+          <button type="submit" {{if eq .Stock 0}}disabled{{end}}>Add to cart</button>
+        </form>
+      </div>
+    </article>
+    {{end}}
+  </div>
+</section>
+{{end}}
+{{end}}

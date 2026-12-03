@@ -34,8 +34,6 @@ STATE_DIR="$DEMO_DIR/.run/$CLUSTER_NAME"
 # contains that piece, so it never stops a process of yours.
 PERSES_PF_PIDFILE="$STATE_DIR/perses-pf.pid"
 PERSES_PF_MATCH="--context $KUBE_CONTEXT -n monitoring port-forward svc/perses"
-OOM_LOOP_PIDFILE="$STATE_DIR/trigger-oomkill.pid"
-OOM_LOOP_MATCH="trigger-oomkill.sh"
 
 # Prefix for the commands the scripts print as hints, so that a hint run
 # as printed acts on this cluster too.

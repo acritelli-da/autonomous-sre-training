@@ -7,6 +7,7 @@
 WATCHER_DIR := k8s-watcher
 CHART       := charts/k8s-watcher
 SCRIPTS_DIR := demo-cluster/scripts
+SCENARIOS_DIR := demo-cluster/scenarios
 DEMO_VALUES := demo-cluster/helm/watcher-values.yaml
 
 # The image, release and namespace the demo uses (see demo-cluster/scripts/up.sh).
@@ -97,9 +98,11 @@ helm-lint: ## Lint the watcher chart and render it per lane combination
 
 # shellcheck runs from the scripts directory so `# shellcheck source=lib.sh`
 # resolves.
-shellcheck: ## Syntax-check (bash -n) and shellcheck the demo scripts
+shellcheck: ## Syntax-check (bash -n) and shellcheck the demo scripts and failure scenarios
 	@cd $(SCRIPTS_DIR) && for f in *.sh; do bash -n "$$f" || exit 1; done; echo "bash -n: ok"
+	@cd $(SCENARIOS_DIR) && for f in *.sh; do bash -n "$$f" || exit 1; done; echo "bash -n (scenarios): ok"
 	cd $(SCRIPTS_DIR) && $(SHELLCHECK) -x *.sh
+	cd $(SCENARIOS_DIR) && $(SHELLCHECK) -x *.sh
 
 image: ## Build the watcher image (localhost/k8s-watcher:dev); never pushed
 	$(DOCKER) build -t $(IMAGE) $(WATCHER_DIR)

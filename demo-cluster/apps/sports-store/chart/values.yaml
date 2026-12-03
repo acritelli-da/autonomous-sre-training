@@ -1,0 +1,215 @@
+app:
+  replicaCount: 2
+  image:
+    repository: localhost/sports-store
+    tag: ""          # defaults to .Chart.AppVersion
+    pullPolicy: IfNotPresent
+  imagePullSecrets: []
+  service:
+    type: ClusterIP
+    port: 80
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+  # Connect through the PgBouncer pooler (true) or straight to the primary's
+  # read-write service (false).
+  usePooler: true
+  # libpq sslmode used by the app. CNPG serves TLS on both the cluster and
+  # pooler, but with a self-signed CA, so "require" (encrypt, don't verify).
+  sslMode: require
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# Product catalog service (cmd/catalog, same image as the app, run as
+# /catalog). Serves GET /products to the app's home page from Valkey, and
+# reads Postgres on a cache miss or when Valkey is unreachable. Turn it off
+# to have the app read the catalog from Postgres directly.
+catalog:
+  enabled: true
+  replicaCount: 2
+  # How long a cached catalog is served before the next Postgres read. Stock
+  # counts on the home page can be this stale; checkout always checks real
+  # stock in Postgres.
+  cacheTTL: 5s
+  # Cap on the catalog's own Postgres connections per pod, so slow catalog
+  # reads (see demo_settings.catalog_read_delay_ms) can't use up the
+  # pooler's connections and starve checkout.
+  dbMaxConns: 3
+  # How long the app waits for the catalog service before failing the page.
+  clientTimeout: 10s
+  service:
+    port: 80
+  resources:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+
+# Synthetic shoppers, so the dashboard has live traffic. Each worker loops:
+# view the home page, every addEvery-th view add a random product to the
+# cart and view the checkout page, every orderEvery-th view place the order,
+# and now and then request a page that doesn't exist (404). The defaults
+# give about 25 requests/s and roughly one order a second; inventory
+# (db/schema.sql) is sized so nothing sells out for about 2 days at that rate.
+loadgen:
+  enabled: true
+  image: docker.io/curlimages/curl:8.11.1
+  # Parallel shoppers, and the pause between each one's page views (seconds).
+  # Request rate scales with workers / interval.
+  workers: 6
+  interval: "0.33"
+  addEvery: 5
+  orderEvery: 20
+  # Product IDs shoppers pick from. Leaves out 15 (Adjustable Dumbbell),
+  # which is deliberately scarce for the out-of-stock path.
+  products: "1 2 3 4 5 6 7 8 9 10 11 12 13 14 16 17 18"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 32Mi
+    limits:
+      memory: 64Mi
+
+# Prometheus scraping and alert rules. Needs kube-prometheus-stack (for the
+# ServiceMonitor/PodMonitor/PrometheusRule CRDs), which up.sh installs first.
+monitoring:
+  enabled: true
+  serviceMonitor:
+    interval: 5s
+    scrapeTimeout: 4s
+  # PrometheusRule for the web app's and catalog service's containers
+  # (templates/alerts.yaml): memory growing toward the limit, near the
+  # limit, OOMKilled, CrashLoopBackOff.
+  alerts:
+    enabled: true
+    memoryNearLimitRatio: 0.8
+    # SportsStoreMemoryGrowing only fires above this share of the limit, so
+    # a container's normal start-up ramp doesn't trip it.
+    memoryGrowingMinRatio: 0.4
+
+# ---------------------------------------------------------------------------
+# Official CloudNativePG "cluster" chart (aliased as "postgres").
+# Full reference: https://github.com/cloudnative-pg/charts/tree/main/charts/cluster
+# ---------------------------------------------------------------------------
+postgres:
+  enabled: true
+  # Fixed name so the app templates can find the generated <name>-app secret
+  # and the <name>-rw service / <name>-pooler-rw pooler.
+  fullnameOverride: sports-store-db
+  type: postgresql
+  mode: standalone
+  version:
+    postgresql: "17"
+
+  cluster:
+    # Redundancy: 1 primary + 2 hot-standby replicas using streaming
+    # replication. The operator handles automatic failover and re-attaches
+    # the old primary as a replica once it comes back.
+    instances: 3
+    storage:
+      size: 1Gi
+      storageClass: ""
+    # Spread instances across nodes. On a single-node kind cluster this is a
+    # soft preference (CNPG default podAntiAffinityType: preferred).
+    affinity:
+      topologyKey: kubernetes.io/hostname
+    # Disallow evicting more than one instance at a time during node drains.
+    enablePDB: true
+    # Switchover (not restart) the primary during rolling updates.
+    primaryUpdateMethod: switchover
+    primaryUpdateStrategy: unsupervised
+    enableSuperuserAccess: false
+    postgresql:
+      # Quorum-based synchronous replication: every commit must be confirmed
+      # by at least one standby before it is acknowledged, so a primary
+      # failure never loses acknowledged orders.
+      synchronous:
+        method: any
+        number: 1
+        dataDurability: required
+      parameters:
+        max_connections: "200"
+    initdb:
+      database: app
+      owner: app
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 512Mi
+    # Metrics: every instance exposes cnpg_* metrics on its "metrics" port.
+    # The chart creates a PodMonitor for them and a PrometheusRule with
+    # CNPG's standard alerts. (Query latency comes from the PgBouncer
+    # exporter below. The chart's pgStatStatements option is left off: in
+    # chart 0.9.0 its metrics ConfigMap isn't referenced by the Cluster.)
+    monitoring:
+      enabled: true
+      podMonitor:
+        enabled: true
+      prometheusRule:
+        enabled: true
+
+  # Redundant connection pooling layer in front of the primary. The -rw pooler
+  # always follows the current primary, so failover is transparent to the
+  # app's connection string.
+  poolers:
+    - name: rw
+      type: rw
+      instances: 2
+      poolMode: session
+      parameters:
+        max_client_conn: "500"
+        default_pool_size: "20"
+        # After a failover, retry the new primary quickly instead of caching
+        # the login failure for the default 15s.
+        server_login_retry: "2"
+      # PgBouncer exporter (cnpg_pgbouncer_* metrics): client wait time,
+      # waiting clients, query time.
+      monitoring:
+        enabled: true
+        podMonitor:
+          enabled: true
+
+  backups:
+    enabled: false
+
+# ---------------------------------------------------------------------------
+# Official Valkey chart (https://github.com/valkey-io/valkey-helm): one
+# Valkey instance used as the catalog cache. No persistence: losing it only
+# empties the cache. Scaling the sports-store-valkey Deployment to 0 is how
+# scenarios/cache-outage.sh takes the cache away.
+# ---------------------------------------------------------------------------
+valkey:
+  enabled: true
+  fullnameOverride: sports-store-valkey
+  persistence:
+    enabled: false
+  # Stay well under the memory limit; evict least-recently-used keys if full.
+  extraConfig: |
+    maxmemory 64mb
+    maxmemory-policy allkeys-lru
+  resources:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+  # redis_exporter sidecar (redis_* metrics: hits, misses, memory, clients).
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+      interval: 5s
+      scrapeTimeout: 4s

@@ -1,7 +1,15 @@
 # Extra kube-prometheus-stack values that scripts/up.sh adds only when
-# SLACK_WEBHOOK_URL is set: Alertmanager posts DemoContainerOOMKilled (see
-# helm/prometheus-stack-values.yaml) to slack-relay, which formats it and
-# forwards it to the Slack webhook. Every other alert stays on "null".
+# SLACK_WEBHOOK_URL is set: Alertmanager posts two of the sports-store
+# chart's alerts to slack-relay, which formats them and forwards them to the
+# Slack webhook. Every other alert stays on "null".
+#
+#   SportsStoreMemoryGrowing       early warning: a container's memory is
+#                                  climbing toward its limit (slow leak)
+#   SportsStoreContainerOOMKilled  a container was OOMKilled
+#
+# SportsStoreMemoryNearLimit and SportsStorePodCrashLooping stay off Slack:
+# during a crash loop they resolve and fire again on every cycle, and K8sGPT
+# already reports the CrashLoopBackOff.
 #
 # Lists replace the chart's defaults, so the default Watchdog route and the
 # "null" receiver are repeated here.
@@ -16,7 +24,7 @@ alertmanager:
         - alertname = "Watchdog"
       - receiver: slack-relay
         matchers:
-        - alertname = "DemoContainerOOMKilled"
+        - alertname =~ "SportsStoreMemoryGrowing|SportsStoreContainerOOMKilled"
         group_by: [alertname, namespace, pod, container]
         group_wait: 10s
         group_interval: 1m

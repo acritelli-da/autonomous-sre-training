@@ -1,0 +1,9 @@
+Summit Sports is deploying.
+
+Postgres: CloudNativePG cluster "{{ include "sports-store.dbName" . }}" with {{ .Values.postgres.cluster.instances }} instances
+  kubectl -n {{ .Release.Namespace }} get cluster {{ include "sports-store.dbName" . }}
+  kubectl -n {{ .Release.Namespace }} get pods -l cnpg.io/cluster={{ include "sports-store.dbName" . }}
+
+App: connects via {{ include "sports-store.dbHost" . }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "sports-store.fullname" . }} 8081:{{ .Values.app.service.port }}
+  then open http://localhost:8081 (Perses uses 8080)

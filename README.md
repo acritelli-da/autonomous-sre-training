@@ -8,11 +8,14 @@
 # autonomous-sre-training
 
 Code for a hands-on autonomous SRE workshop. One script builds a local
-[kind](https://kind.sigs.k8s.io) cluster with three small sample apps,
-Prometheus and [Perses](https://perses.dev), the [K8sGPT](https://k8sgpt.ai) operator, and a small
-watcher that writes K8sGPT Results. You then break an app on purpose (an
-OOMKill, a slow memory leak, a ConfigMap change) and compare what each layer
-catches: the golden-signal dashboard, K8sGPT's analysis (optionally explained
+[kind](https://kind.sigs.k8s.io) cluster running a small online store (a Go
+web app and catalog service, a Valkey cache, a highly available Postgres
+cluster and a load generator), Prometheus and [Perses](https://perses.dev),
+the [K8sGPT](https://k8sgpt.ai) operator, and a small watcher that writes
+K8sGPT Results. You then break the store on purpose with a failure scenario
+(an OOMKill, a slow memory leak, a bad config push, a cache outage, a
+database password rotation) and compare what each layer catches: the
+golden-signal dashboard and alerts, K8sGPT's analysis (optionally explained
 by an LLM and posted to Slack), and the watcher.
 
 The cluster runs on your laptop. An LLM and Slack are optional.
@@ -39,7 +42,7 @@ either a cloud API key or a model on your laptop ([LLM](#llm-optional)).
 Without them K8sGPT still writes Results, with no AI explanation, and
 nothing goes to Slack.
 
-- **Laptop:** 16 GB of RAM. The demo uses about 3.5 GB. Running the LLM on
+- **Laptop:** 16 GB of RAM. The demo uses about 3 GB (its kind node measured 2.6 GB after setup). Running the LLM on
   your laptop instead (Ollama's default model) needs 32 GB.
 - **OS:** macOS or Linux. On Windows, use WSL2 and clone the repo inside WSL
   so the scripts keep their LF line endings.
@@ -72,14 +75,14 @@ comes from the cluster tool itself: creating the cluster switches your
 current kubectl context to that one. The commands below name the context
 explicitly anyway.
 
-**Trigger an OOMKill** in the `payments-api` app:
+**Break the store**: OOMKill one of the web app's two pods, again and again:
 
 ```bash
-./scripts/trigger-oomkill.sh
+./scenarios/oomkill.sh
 ```
 
 **See what K8sGPT found.** It scans about every 30 seconds; the crash-looping
-`payments-api` pod shows up within a minute or two:
+`sports-store` pod shows up within a few minutes:
 
 ```bash
 kubectl --context kind-demo-cluster -n k8sgpt-system get results
@@ -93,13 +96,13 @@ Without an LLM, each Result names the problem (`spec.error`); with one,
 <http://localhost:8080/projects/demo-cluster/dashboards/demo-cluster-overview>
 (no login). If the port-forward stopped, run `./scripts/perses.sh`.
 
-**Stop the fault:**
+**Undo the failure:**
 
 ```bash
-./scripts/trigger-oomkill.sh --stop
+./scenarios/oomkill.sh --revert
 ```
 
-The slow leak, the ConfigMap watcher, the dashboard panels and every script
+The other failure scenarios, the store itself, the dashboard and every script
 are described in [demo-cluster/README.md](demo-cluster/README.md).
 
 ## LLM (optional)
@@ -154,9 +157,9 @@ Run these from `demo-cluster/`:
 
 | Command | What it does |
 |---|---|
-| `./scripts/soft-reset.sh` | Keeps the cluster and returns it to its just-installed state: stops the faults, replaces the sample app pods, wipes Prometheus data, deletes all Results. |
+| `./scripts/soft-reset.sh` | Keeps the cluster and returns it to its just-installed state: reverts every active failure scenario, replaces the store's app pods, wipes Prometheus data, deletes all Results. |
 | `./scripts/reset.sh` | Deletes the cluster and builds it again (`down.sh`, then `up.sh`). |
-| `./scripts/down.sh` | Stops the Perses port-forward and the OOMKill loop, then deletes the cluster (kind or k3d). |
+| `./scripts/down.sh` | Stops the Perses port-forward, then deletes the cluster (kind or k3d). |
 
 From the repository root, `make down` runs `down.sh`.
 
@@ -173,11 +176,13 @@ K8sGPT tells you what broke. To see an autonomous SRE platform detect the same f
 ```
 .
 ├── demo-cluster/         the workshop cluster: start here
-│   ├── scripts/          up, down, reset, fault triggers, helpers
-│   ├── manifests/        sample apps, load generator, K8sGPT resource, Slack relay and probe
-│   ├── helm/             values for kube-prometheus-stack, Perses, the K8sGPT operator and the watcher
-│   ├── perses/           the dashboard, its project and datasource (Perses resources)
-│   ├── docs/             running K8sGPT with LM Studio
+│   ├── scripts/          up, down, reset, helpers
+│   ├── scenarios/        the failure scenarios (each undone with --revert)
+│   ├── apps/sports-store/  the demo store: Go source, Dockerfile, Helm chart
+│   ├── manifests/        K8sGPT resource, Slack relay and probe
+│   ├── helm/             values for kube-prometheus-stack, Perses, the K8sGPT operator, the watcher and the store
+│   ├── perses/           the dashboard (and its generator), its project and datasource
+│   ├── docs/             workshops, running K8sGPT with LM Studio, connecting DataAgent
 │   └── .env.example      optional settings (LLM, Slack)
 ├── k8s-watcher/              Go source of the watcher
 ├── charts/k8s-watcher/       Helm chart for the watcher

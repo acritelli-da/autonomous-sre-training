@@ -1,0 +1,21 @@
+{{- if and .Values.monitoring.enabled (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/ServiceMonitor") }}
+# Scrapes the app's /metrics (sports_store_* plus Go runtime metrics).
+# The CNPG chart creates the PodMonitors for Postgres and PgBouncer. The
+# Perses dashboard is not part of the chart: up.sh loads it from
+# demo-cluster/perses/ into the monitoring namespace.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "sports-store.fullname" . }}
+  labels:
+    {{- include "sports-store.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "sports-store.selectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.monitoring.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.monitoring.serviceMonitor.scrapeTimeout }}
+{{- end }}

@@ -1,76 +1,89 @@
 # SRE Dashboard Best Practices
 
-*A practical walkthrough of how we built the [demo-cluster](../demo-cluster/) dashboard — the metrics we monitor, the Perses + Prometheus configuration, and the SRE patterns we leaned on. The dashboard is intentionally minimal but covers a complete fault-detection story; everything here is meant to be reusable.*
+*How we built the [demo-cluster](../demo-cluster/) dashboard: the metrics it reads, the Perses and Prometheus setup, and the SRE patterns behind it. The dashboard covers one small online store, but the patterns are meant to be reused.*
 
 ## TL;DR
 
-We built a 23-panel [Perses](https://perses.dev) dashboard for a 3-app demo Kubernetes cluster that demonstrates the **golden signals** (Latency / Throughput / Errors / Saturation) of an SRE workflow alongside an AI agent (K8sGPT) that auto-detects faults. The dashboard exposes two parallel health scores — cluster health and agent self-health — so a viewer can immediately see whether the system is broken AND whether the detector is doing its job.
+The demo runs the sports-store app ("Summit Sports"): a Go web app, a catalog service cached in Valkey, and a three-instance CloudNativePG Postgres cluster behind PgBouncer. A 36-panel [Perses](https://perses.dev) dashboard, "Summit Sports — Health & Golden Signals", shows the **golden signals** (Latency, Throughput, Errors, Saturation) for each of those layers, with one Composite Health Score on top. Each failure scenario in [`demo-cluster/scenarios/`](../demo-cluster/scenarios/) shows up in a specific row.
 
 The key takeaways:
 
-1. **Golden signals beat raw metrics.** A 4-panel LTES row tells you more than a wall of raw graphs.
-2. **One composite health score is the headline.** Operators don't watch 8 numbers; they watch one and drill in if it drops.
-3. **Empty panels should look healthy, not broken.** Give stat queries an `or vector(0)` fallback, so a healthy cluster shows a green 0 instead of "No data".
-4. **`up == 1` is the only reliable availability signal.** Application-emitted 5xx counters miss connection-refused / pod-down scenarios entirely.
-5. **Scrape intervals are tunable.** 5s for live demos / dashboards, 15-30s for production.
-
-The rest of this document is the *how*.
+1. **Golden signals per layer beat raw metrics.** One LTES row each for the app, the catalog and Postgres tells you which layer moved.
+2. **One composite health score is the headline.** Operators watch one number and drill in when it drops.
+3. **Empty panels should look healthy, not broken.** Give stat queries an `or vector(0)` fallback so a healthy cluster shows a green 0 instead of "No data".
+4. **The app's own 5xx counter misses the worst outages.** A pod that is down, or alive but not Ready, sends no 5xx. Add scrape availability (`up`) and ready replicas to the error signal.
+5. **Show memory as a share of each container's limit, and alert on the trend.** A leak is a straight line toward 100%; `predict_linear` warns minutes before the OOMKill.
+6. **Generate the dashboard from code.** Edit [`generate.py`](../demo-cluster/perses/generate.py), not the JSON.
 
 ---
 
 ## 1. What we're monitoring
 
-### 1.1 The three demo apps
+### 1.1 The components
 
-| App | Stack | Role | What's emitted |
-|---|---|---|---|
-| `payments-api` | Go | OOMKill victim | `payments_api_http_requests_total{method, path, status}` (counter) + `payments_api_http_request_duration_seconds` (histogram) |
-| `recommend-svc` | Python (stdlib http.server) | Slow-leak victim | `recommend_svc_http_requests_total{...}` + duration histogram |
-| `catalog-svc` | nginx | Healthy control | No /metrics endpoint — availability tracked via `kube_pod_status_ready` |
+Everything runs in the `demo-apps` namespace, installed by the sports-store Helm chart ([`demo-cluster/apps/sports-store/chart/`](../demo-cluster/apps/sports-store/chart/)):
 
-Each instrumented app exposes `/metrics` on the same port as its HTTP service (`:8080`). The middleware records request count + duration with `(method, path, status)` labels.
+| Component | What it is | Metrics |
+|---|---|---|
+| `sports-store` | Go web app (chi router), 2 pods, 256Mi limit | `sports_store_*` on `/metrics`: requests, latency histogram, in-flight requests, pgx pool, orders, checkout failures |
+| `sports-store-catalog` | Go catalog service (same image, run as `/catalog`), 2 pods, 128Mi limit. Serves `/products` from Valkey, reads Postgres on a miss | `sports_store_catalog_*`: cache lookups by result, Postgres reads and read time, requests, its own pool |
+| `sports-store-valkey` | Valkey, 1 pod, catalog cache (5s TTL, no persistence) | `redis_*` from the redis_exporter sidecar |
+| `sports-store-db-pooler-rw` | PgBouncer, 2 pods, always routes to the current primary | `cnpg_pgbouncer_*` |
+| `sports-store-db-1..3` | Postgres 17 under CloudNativePG: 1 primary, 2 replicas, quorum synchronous replication | `cnpg_*` |
+| `sports-store-loadgen` | 6 curl shoppers, about 25 req/s and one order a second | none; it exists so every panel has data |
 
 ### 1.2 The metric sources
 
-Three categories of metrics feed the dashboard:
+- **App and catalog (LTE plus pool saturation)**: emitted by the Go code in [`metrics.go`](../demo-cluster/apps/sports-store/metrics.go) and [`cmd/catalog/metrics.go`](../demo-cluster/apps/sports-store/cmd/catalog/metrics.go), scraped through two `ServiceMonitor`s in the chart.
+- **Postgres and PgBouncer**: CloudNativePG's built-in exporters on the `metrics` port of each instance and pooler pod. The CloudNativePG `cluster` chart creates a `PodMonitor` for each (`monitoring.podMonitor.enabled` in [`values.yaml`](../demo-cluster/apps/sports-store/chart/values.yaml)) and a `PrometheusRule` with CloudNativePG's standard alerts.
+- **Valkey**: `redis_exporter`, scraped by the Valkey chart's `ServiceMonitor` (`valkey.metrics.serviceMonitor`).
+- **Kubernetes state and resources**: `kube-state-metrics` (ready replicas, restarts, last termination reason, waiting reason, memory limits, PVCs) and cAdvisor (`container_memory_working_set_bytes`), both from kube-prometheus-stack's defaults.
+- **Alerts**: the `ALERTS` series Prometheus writes for every pending or firing rule, used by the *Firing alerts* tile.
 
-- **App-level (LTE)**: Throughput, latency, errors per service. Emitted by the apps themselves; scraped by Prometheus via per-app `ServiceMonitor` resources.
-- **Kubernetes-level (S + state)**: CPU, memory, pod restart count, container waiting reasons, pod readiness. Emitted by `kube-state-metrics` (running pods/state) and `cAdvisor` (container resource usage). Scraped via the kube-prometheus-stack defaults.
-- **AI agent (K8sGPT)**: `k8sgpt_number_of_results{object_namespace}`, `k8sgpt_number_of_results_by_type{kind, name}`, `k8sgpt_number_of_failed_backend_ai_calls{backend}`, `k8sgpt_reconcile_error_count`, plus controller-runtime's `controller_runtime_reconcile_*` and `controller_runtime_active_workers` for the `k8sgpt` controller. Emitted by the K8sGPT operator.
-- **Slack webhook (only with Slack on)**: `slack_webhook_up`, from the small slack-probe deployment.
+The memory leak code in [`internal/leak/leak.go`](../demo-cluster/apps/sports-store/internal/leak/leak.go) also exports `sports_store_oomkill_{active,held_bytes,limit_bytes}` and `sports_store_catalog_leak_{active,held_bytes,limit_bytes}`. The dashboard doesn't use them: it shows a leak through cAdvisor and kube-state-metrics, the way you would see a real one. Only `scenarios/slow-leak.sh` reads `sports_store_catalog_leak_active`, to tell when the pods have picked up the setting.
 
 ### 1.3 The LTES signal map
 
-For each app the dashboard answers four questions:
+Each layer gets a row of four panels, always in the order L, T, E, S:
 
-| Letter | Question | Metric we use |
-|---|---|---|
-| **L** atency | How slow are requests? | `histogram_quantile(0.95, sum by(le) (rate(*_http_request_duration_seconds_bucket[1m])))` |
-| **T** hroughput | How many requests/sec? | `sum(rate(*_http_requests_total[1m]))` |
-| **E** rrors | What fraction are failing? | 5xx rate + `(1 - avg_over_time(up[1m]))` (availability gap) |
-| **S** aturation | How close to resource limits? | memory working set as % of the memory limit, per container |
+| Letter | App | Catalog & cache | Postgres |
+|---|---|---|---|
+| **L**atency | p50/p95/p99 from `sports_store_http_request_duration_seconds` | `/products` p50/p95, Postgres read p95 | PgBouncer query time and wait-for-connection time |
+| **T**hroughput | req/s by status class | reads by source (hit, miss, error), Postgres reads | queries via the pooler, commits on the primary |
+| **E**rrors | 5xx share plus time unavailable; 4xx separately | `/products` 5xx, share of reads with Valkey unreachable | no primary, instances down, rollback share |
+| **S**aturation | pgx pool use, memory % of limit | catalog DB connections % of cap, Valkey memory % of `maxmemory` | connections % of `max_connections`, memory % of limit |
 
-The shipped Saturation panel covers memory only, the resource every demo fault exhausts. §3.5 shows how to fold CPU in.
+Every saturation panel draws a red dashed line at 100%.
 
-**Best-practice note**: real SRE practice (per the Google SRE book) is **LTE + S = the golden signals**. Some teams use **RED** (Rate, Errors, Duration) which is the same minus saturation, or **USE** (Utilization, Saturation, Errors) for infrastructure. We use LTES because the demo needs to show both application AND infrastructure faults.
+**Best-practice note**: the golden signals come from the Google SRE book. RED (Rate, Errors, Duration) is the same minus saturation; USE (Utilization, Saturation, Errors) is for infrastructure. We use LTES on every layer because the store fails in all of those ways: a leak is a saturation problem, a bad config push an error problem, a cache outage a latency problem.
 
-### 1.4 The Composite Health score
+### 1.4 The Composite Health Score
 
-Single 0-100 number penalizing the worst signals:
+One 0-100 number. Each term subtracts points on its own, so problems stack. The terms, from the panel description in `generate.py`:
 
 ```
-100
-  - 50  if any pod is in CrashLoopBackOff
-  - 20  if any pod's memory utilisation > 50%
-  - 30  if any pod's memory utilisation > 80%
-  - 30  if payments-api error rate > 1%
-  - 30  if recommend-svc error rate > 1%
-  - 50  if any of the 3 apps' pod is NotReady
+100 (baseline)
+−50 · no app pod available
+−20 · fewer app pods available than desired
+−30 · app 5xx or unavailability > 1% (1m)
+−20 · app p95 latency > 500 ms
+−40 · no Postgres primary (writes impossible)
+−20 · a Postgres instance is down
+−20 · replication lag > 10 s
+−20 · app DB pool > 80% used, or clients waiting in PgBouncer
+−10 · no Valkey pod ready (catalog reads all go to Postgres)
+−20 · an app or catalog container was OOMKilled (5m) or is in CrashLoopBackOff
 ```
 
-The query wraps the sum in `clamp_min(..., 0)`, so the score never goes below 0. Used as the **headline panel** — operators glance at one number to know if anything needs attention.
+The query wraps the sum in `clamp_min(..., 0)`. Colours: 80 and above green, 50-79 yellow, below 50 red.
 
-**Best-practice note**: composite scores work *if and only if* the penalties are calibrated against your own SLOs. A 5% error rate might be normal for one service and catastrophic for another. Build the score, then dial the thresholds against historical data.
+A few terms show what "is anything wrong?" means for a database-backed app:
+
+- **A Postgres instance is down** compares `cnpg_collector_up` with the number of instance PVCs, `count(kube_persistentvolumeclaim_info{namespace="demo-apps", persistentvolumeclaim=~"sports-store-db-[0-9]+"})`, falling back to 3. A pod that is gone stops reporting, so the count of what should exist has to come from somewhere else.
+- **Pool saturation and PgBouncer waiting clients** are one term (`clamp_max(... + ..., 1)`), so the same problem seen from both sides costs 20, not 40.
+- **A cache outage costs only 10.** The catalog keeps working without Valkey; the latency term catches it if it gets slow enough to matter.
+
+**Best-practice note**: a composite score works only if the penalties match your SLOs. A 1% error rate is fine for one service and an incident for another. Build the score, then tune it against your own history.
 
 ---
 
@@ -78,17 +91,11 @@ The query wraps the sum in `clamp_min(..., 0)`, so the score never goes below 0.
 
 ### 2.1 The stack
 
-We use **kube-prometheus-stack** (the Prometheus Operator chart). It bundles:
+We use **kube-prometheus-stack** (the Prometheus Operator chart): Prometheus, Alertmanager (which routes two of the app's alerts to Slack when `SLACK_WEBHOOK_URL` is set, §4.6), kube-state-metrics, node-exporter, and the Prometheus Operator, which turns `ServiceMonitor`, `PodMonitor` and `PrometheusRule` resources into Prometheus config.
 
-- **Prometheus** — the metric store and query engine
-- **Alertmanager** — for alerts (not used in our demo, but provisioned)
-- **kube-state-metrics** — exports Kubernetes object state as metrics
-- **node-exporter** — host-level CPU/memory/disk metrics
-- **Prometheus Operator** — manages ServiceMonitor / PodMonitor / Prometheus CRDs
+The chart's bundled dashboard UI is off (`grafana.enabled: false`). Dashboards run in [Perses](https://perses.dev), a CNCF dashboard tool whose dashboards are plain resources (`Project`, `GlobalDatasource`, `Dashboard`), installed from its own chart with [`perses-values.yaml`](../demo-cluster/helm/perses-values.yaml).
 
-We turn off the chart's bundled dashboard UI (`grafana.enabled: false`) and run [Perses](https://perses.dev), a CNCF dashboard tool whose dashboards are plain resources (`Project`, `GlobalDatasource`, `Dashboard`), from its own chart with [`perses-values.yaml`](../demo-cluster/helm/perses-values.yaml). Set `scrapeInterval` on the Prometheus datasource to match Prometheus (5s here): Perses never queries with a smaller step, and without it assumes 1m, so a 2-minute panel gets three points and its stat tiles can lag a minute behind.
-
-Installed via Helm, pinned to one chart version (this is what `demo-cluster/scripts/up.sh` runs):
+Installed with Helm, pinned to one chart version (`demo-cluster/scripts/up.sh` runs this):
 
 ```bash
 helm --kube-context kind-demo-cluster upgrade --install prometheus-stack \
@@ -98,72 +105,47 @@ helm --kube-context kind-demo-cluster upgrade --install prometheus-stack \
   -f demo-cluster/helm/prometheus-stack-values.yaml
 ```
 
-The release name matters: it becomes the `release: prometheus-stack` label Prometheus selects ServiceMonitors by (§2.3).
-
 ### 2.2 Scrape interval tuning
 
-The kube-prometheus-stack default scrape interval is **30 seconds**. For the demo we tuned it to **5 seconds** in [`prometheus-stack-values.yaml`](../demo-cluster/helm/prometheus-stack-values.yaml):
+kube-prometheus-stack scrapes every **30 seconds** by default. The demo uses **5 seconds**, set as `prometheus.prometheusSpec.scrapeInterval` (and `evaluationInterval`, with `retention: 6h`) in [`prometheus-stack-values.yaml`](../demo-cluster/helm/prometheus-stack-values.yaml). The app, catalog and Valkey monitors also set `interval: 5s`; the CloudNativePG PodMonitors set none and use the global 5s.
+
+Set the same value as `scrapeInterval` on the Perses datasource ([`perses/datasource.yaml`](../demo-cluster/perses/datasource.yaml)). Perses never queries with a smaller step than that, and without it assumes 1m, so a 2-minute window gets three points and a stat tile can show a value a minute old.
+
+**Why 5s for demos**: with the dashboard's 5s refresh, a fault is on screen within seconds, and a fast OOMKill (about 30 seconds from start to kill) shows as a climb instead of two dots.
+
+**Why not in production**: 6x the samples of 30s scraping, roughly twice the CPU on Prometheus, more disk, more load on kube-state-metrics. Use 15-30s and keep 5s for short debugging sessions.
+
+### 2.3 ServiceMonitor and PodMonitor pattern
+
+The app's ServiceMonitor, from [`templates/monitoring.yaml`](../demo-cluster/apps/sports-store/chart/templates/monitoring.yaml), as `helm template` renders it (labels trimmed):
 
 ```yaml
-prometheus:
-  prometheusSpec:
-    scrapeInterval: 5s
-    evaluationInterval: 5s
-    retention: 6h
-    resources:
-      limits:
-        memory: 768Mi
-        cpu: 750m
-```
-
-**Why 5s for demos**: paired with the dashboard's 5s auto-refresh, every dashboard frame is fresh. Faults appear on screen within ~5s of happening. Critical for video pacing.
-
-**Why NOT 5s in production**: 6x more data than 30s scraping. Burns more CPU/disk and stresses kube-state-metrics. **Production recommendation: 15-30s scrape, with 5s reserved for short-lived debugging sessions.**
-
-**Trade-off summary**:
-
-| Scrape interval | Use case | Storage impact | CPU impact |
-|---|---|---|---|
-| 5s | Live demos, debugging | 6× baseline | ~2× baseline |
-| 15s | Active dashboards, dev | 2× baseline | ~1.3× baseline |
-| 30s | Production default | 1× baseline | 1× baseline |
-| 60s+ | Long-term archival, cost-sensitive | 0.5× | 0.7× |
-
-### 2.3 ServiceMonitor pattern (the right way to scrape apps)
-
-For each instrumented app we created a `ServiceMonitor` resource that tells Prometheus which Service to scrape:
-
-```yaml
-# demo-cluster/manifests/payments-api/servicemonitor.yaml
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
-  name: payments-api
-  namespace: demo-apps
-  labels:
-    release: prometheus-stack   # <-- CRITICAL, see below
+  name: sports-store
 spec:
-  namespaceSelector:
-    matchNames: [demo-apps]
   selector:
     matchLabels:
-      app: payments-api
+      app.kubernetes.io/name: sports-store
+      app.kubernetes.io/instance: sports-store
+      app.kubernetes.io/component: web
   endpoints:
     - port: http
       path: /metrics
       interval: 5s
-      scrapeTimeout: 3s
+      scrapeTimeout: 4s
 ```
 
-**Best-practice note — the `release` label gotcha**: kube-prometheus-stack configures Prometheus to *only select ServiceMonitors with `release: prometheus-stack` labels*. We hit this twice during the demo build:
+The catalog's ServiceMonitor in [`templates/catalog.yaml`](../demo-cluster/apps/sports-store/chart/templates/catalog.yaml) is the same with `component: catalog`. The two Services share the `name` and `instance` labels, so `component` is what keeps them apart. Prometheus names each job after its Service, so the queries filter on `job="sports-store"` and `job="sports-store-catalog"`.
 
-1. Our own ServiceMonitors needed the label added.
-2. The **K8sGPT operator's chart-provided ServiceMonitor** was missing it, so Prometheus completely ignored the operator's metrics.
+Postgres and PgBouncer are scraped by **PodMonitors**, not ServiceMonitors: each Postgres instance has to be scraped on its own (a Service would load-balance across primary and replicas), and the pooler exporter runs in each PgBouncer pod. The CloudNativePG chart creates `sports-store-db-cluster-podmonitor` (selects `cnpg.io/podRole: instance`) and `sports-store-db-pooler-rw-podmonitor` (selects `cnpg.io/podRole: pooler`). Their series carry the pod name, so the Postgres queries filter on `pod=~"sports-store-db-[0-9]+"` and `pod=~"sports-store-db-pooler-.*"`.
 
-**Diagnostic command** when metrics aren't appearing:
+**Best-practice note: which monitors Prometheus picks up.** By default kube-prometheus-stack's Prometheus selects only monitors and rules labelled `release: <helm release name>`. The sports-store, CloudNativePG and Valkey charts don't add that label, so the demo turns the default off with `serviceMonitorSelectorNilUsesHelmValues`, `podMonitorSelectorNilUsesHelmValues`, `ruleSelectorNilUsesHelmValues` and `probeSelectorNilUsesHelmValues` all set to `false` under `prometheus.prometheusSpec`. Prometheus then selects every monitor and rule in the cluster. That suits a single-tenant demo cluster. In a shared cluster keep the selector and add the label to your monitors (most charts have an `additionalLabels` value for it).
+
+**Diagnostic** when metrics don't appear:
 
 ```bash
-# Is the target even visible to Prometheus?
 kubectl --context kind-demo-cluster -n monitoring \
   port-forward svc/prometheus-stack-kube-prom-prometheus 9090 &
 sleep 2
@@ -172,389 +154,374 @@ curl -sS http://localhost:9090/api/v1/targets | \
 kill %1   # stop the port-forward
 ```
 
-If your target isn't listed → ServiceMonitor not discovered. Check:
-1. ServiceMonitor labels include `release: prometheus-stack`
-2. Service labels match ServiceMonitor `.spec.selector.matchLabels`
-3. Service has a **named port** (`name: http`, not just `port: 80`) and the ServiceMonitor's `endpoint.port` references that name
-4. Service is in a namespace allowed by `serviceMonitorNamespaceSelector`
+If your target isn't listed, the monitor wasn't selected or matched nothing. Check that Prometheus's monitor and namespace selectors allow it, that the Service's (or pod's) labels match the monitor's `selector.matchLabels`, and that the port is **named** (`name: http`) and the monitor's `port` uses that name.
 
 ### 2.4 App-side instrumentation
 
-Go (using `prometheus/client_golang`):
+From [`metrics.go`](../demo-cluster/apps/sports-store/metrics.go) (`prometheus/client_golang`):
 
 ```go
-import (
-    "github.com/prometheus/client_golang/prometheus"
-    "github.com/prometheus/client_golang/prometheus/promauto"
-    "github.com/prometheus/client_golang/prometheus/promhttp"
-)
+httpRequests = promauto.NewCounterVec(prometheus.CounterOpts{
+    Name: "sports_store_http_requests_total",
+    Help: "HTTP requests handled, by method, route pattern and status code.",
+}, []string{"method", "route", "status"})
 
-var (
-    httpRequests = promauto.NewCounterVec(
-        prometheus.CounterOpts{
-            Name: "payments_api_http_requests_total",
-            Help: "Total HTTP requests, labeled by method, path, status.",
-        },
-        []string{"method", "path", "status"},
-    )
-    httpDuration = promauto.NewHistogramVec(
-        prometheus.HistogramOpts{
-            Name:    "payments_api_http_request_duration_seconds",
-            Help:    "HTTP request duration in seconds.",
-            Buckets: []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
-        },
-        []string{"method", "path"},
-    )
-)
-http.Handle("/metrics", promhttp.Handler())
+httpDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
+    Name:    "sports_store_http_request_duration_seconds",
+    Help:    "HTTP request latency, by method and route pattern.",
+    Buckets: []float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
+}, []string{"method", "route"})
 ```
 
-Python (`prometheus_client`):
+The middleware labels each request with chi's route pattern, read after the handler has run (chi knows the pattern only once routing is done):
 
-```python
-from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
-
-REQUESTS = Counter('recommend_svc_http_requests_total', 'HTTP requests', ['method', 'path', 'status'])
-DURATION = Histogram('recommend_svc_http_request_duration_seconds', 'HTTP request duration in seconds',
-                    ['method', 'path'],
-                    buckets=(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10))
-
-# Inside the request handler:
-def do_GET(self):
-    path = urlparse(self.path).path
-    start = time.time()
-    status = 200
-    try:
-        ... handle ...
-    except Exception:
-        status = 500
-        raise
-    finally:
-        REQUESTS.labels(method="GET", path=path, status=str(status)).inc()
-        DURATION.labels(method="GET", path=path).observe(time.time() - start)
+```go
+route := "unmatched"
+if rc := chi.RouteContext(r.Context()); rc != nil && rc.RoutePattern() != "" {
+    route = rc.RoutePattern()
+}
 ```
+
+The app also exports its pgx pool through a custom collector (`sports_store_db_pool_acquired_connections`, `_idle_connections`, `_max_connections`, `_empty_acquires_total` and more) and two business counters, `sports_store_orders_total` and `sports_store_checkout_failures_total{reason}`. The catalog service exports `sports_store_catalog_cache_lookups_total{result}` (`hit`, `miss`, `error`, `disabled`), `sports_store_catalog_db_reads_total`, the `sports_store_catalog_db_read_duration_seconds` histogram, `sports_store_catalog_read_delay_seconds`, and its pool as `sports_store_catalog_db_pool_acquired_conns` and `sports_store_catalog_db_pool_max_conns`.
 
 **Best-practice notes on instrumentation**:
 
-- **Use a consistent metric name prefix per service.** We use `payments_api_*` and `recommend_svc_*` — makes label filtering trivial: `sum(rate(payments_api_*[1m]))`.
-- **`status` label cardinality is bounded.** 200, 4xx, 5xx — handful of values. Avoid putting *user IDs* or unbounded data in labels (cardinality explosion → Prometheus OOM).
-- **Histogram buckets matter.** Default `prometheus.DefBuckets` is 5ms-10s; if your service is sub-millisecond, you'll have all data in one bucket and quantiles will be useless. We use `0.001-10s` for HTTP services.
-- **Always include a per-path label** for HTTP services. Aggregating away from `path` is easy; you can't recover per-path info if it was never recorded. Label the *route*, not the raw URL: payments-api passes a fixed route name per handler, while recommend-svc records the raw path even for 404s, which is only safe because nothing outside the cluster can reach it.
+- **One prefix per service.** `sports_store_*` for the app, `sports_store_catalog_*` for the catalog. One regex finds everything a service emits.
+- **Label the route, never the raw URL.** The route pattern keeps the label bounded; requests that match no route become `unmatched`, so a scanner hitting random paths can't create new series.
+- **Keep `status` bounded.** A handful of codes. Never put user IDs, order IDs or other unbounded values in labels.
+- **Pick histogram buckets for your latencies.** A cached `/products` answers in about a millisecond, so the buckets start at 1ms. The catalog's Postgres read histogram goes up to 60s because the cache-outage scenario adds artificial delay.
+- **Pre-create label values.** Both services call `WithLabelValues` for every `reason` and `result` at startup, so those series exist at 0 before the first failure. Otherwise the first event only creates the series, `rate()` misses it, and the panel says "No data" instead of 0.
+- **Export the saturation only the process can see.** Pool size, connections in use and waits for a connection are often what runs out first in a database-backed app.
 
-### 2.5 Dashboard provisioning via ConfigMap
+### 2.5 Dashboard as generated code
 
-The Perses resources are versioned in git in [`demo-cluster/perses/`](../demo-cluster/perses/): the dashboard ([`demo-cluster-overview.json`](../demo-cluster/perses/demo-cluster-overview.json)), its project and the Prometheus datasource. They are loaded into Perses via one labeled ConfigMap:
+The dashboard JSON, [`demo-cluster-overview.json`](../demo-cluster/perses/demo-cluster-overview.json), is generated by [`generate.py`](../demo-cluster/perses/generate.py). Edit the script, then, from `demo-cluster/`:
 
 ```bash
-kubectl --context kind-demo-cluster create configmap demo-cluster-perses \
-  --from-file=perses/project.yaml --from-file=perses/datasource.yaml \
-  --from-file=perses/demo-cluster-overview.json \
-  --namespace monitoring --dry-run=client -o yaml | kubectl --context kind-demo-cluster apply -f -
-
-kubectl --context kind-demo-cluster -n monitoring label configmap demo-cluster-perses \
-  perses.dev/resource=true --overwrite
+python3 perses/generate.py
+./scripts/up.sh          # or just its "Perses dashboard" step
 ```
 
-`up.sh` does the same with every `.yaml` and `.json` file in `perses/`, then waits until Perses has reloaded the dashboard and fails if Perses logged a provisioning error, since Perses reports a rejected resource only in its log.
+The script writes queries with placeholders (`__NAMESPACE__`, `__APP__`, `__DB_CLUSTER__`, `__CACHE__`) and fills them from one `VALUES` dict when it writes the file (`demo-apps`, `sports-store`, `sports-store-db`, `sports-store-valkey`). Shared pieces are Python strings: the label selectors (`APP_TRAFFIC`, `DB`, `POOL`, `CAT`, `CACHE`, `SVC`) and expressions such as the app 5xx ratio, the primary detection and the OOMKill count, which appear both in their own panels and in the health score. `stat()` and `ts()` helpers set the Perses plugin options in one place.
 
-The Perses chart's sidecar watches for ConfigMaps in the `monitoring` namespace labeled `perses.dev/resource=true` and writes them into Perses's provisioning folder, which Perses re-reads every 15 seconds.
+Why generate instead of hand-editing 36 panels of JSON: the health score reuses the panels' own expressions, so it can't drift from what they show; changing a selector (say, the namespace) is one line, not a search-and-replace; and a change is a few lines of reviewable Python, with the regenerated JSON diff there to check the result.
 
-**Best-practice note — never edit dashboards in the Perses UI**: the next provisioning pass overwrites them with the files from the ConfigMap. The flow is:
+### 2.6 Provisioning via ConfigMap
 
-1. Make changes in JSON locally (or copy the JSON from the UI's edit view)
-2. Commit to git
-3. Re-apply the ConfigMap (in the demo: re-run `./scripts/up.sh`)
+The Perses resources live in [`demo-cluster/perses/`](../demo-cluster/perses/): the dashboard, its `Project` ([`project.yaml`](../demo-cluster/perses/project.yaml)) and the `prometheus` `GlobalDatasource`. `do_dashboard` in [`up.sh`](../demo-cluster/scripts/up.sh) puts every `.yaml` and `.json` file there into one ConfigMap, `demo-cluster-perses` in `monitoring`, labelled `perses.dev/resource=true` (`generate.py` stays out). The Perses chart's sidecar copies ConfigMaps labelled `perses.dev/resource=true` in `monitoring` into Perses's provisioning folder, which Perses re-reads every 15 seconds.
+
+Perses reports a rejected resource only in its log and keeps serving the last good version. So `up.sh` doesn't stop at applying the ConfigMap: it waits until the dashboard's `updatedAt` moves past the time of the apply, and fails if Perses logged a provisioning error.
+
+**Best-practice note: never edit dashboards in the Perses UI.** The next provisioning pass overwrites them. The flow is:
+
+1. Change `generate.py` (to experiment, edit in the UI and copy the query back)
+2. Regenerate the JSON and commit both files
+3. Re-run `./scripts/up.sh`
 4. Perses picks it up within 15 seconds
 
-This pattern is **GitOps for dashboards**. Make it the convention from day one or it'll bite you the moment a teammate's UI edit silently disappears.
+This is GitOps for dashboards. Make it the convention from the start, before a teammate's UI edit silently disappears.
 
 ---
 
-## 3. PromQL patterns (with best-practice annotations)
+## 3. PromQL patterns
 
-The queries that drive the dashboard. Each is reusable as-is in your own setup; just swap the metric names.
+The patterns behind the dashboard, quoted from the generated JSON. Swap the metric names and they work elsewhere.
 
-### 3.1 Rate of a counter
+### 3.1 Rate of a counter, without probes and scrapes
 
 ```promql
-sum(rate(payments_api_http_requests_total[1m]))
+sum(rate(sports_store_http_requests_total{namespace="demo-apps", job="sports-store", route!~"/metrics|/livez|/healthz"}[1m]))
 ```
 
-- **What it gives you**: requests per second, averaged over the last 1 minute.
-- **Why the `[1m]` window**: smaller windows (e.g., `[30s]`) react faster but with more noise. Larger (`[5m]`) smoother but laggy.
-- **Pair with scrape interval**: 5s scrape × 1m window = 12 samples per rate calculation — clean and responsive.
+- **`route!~...`**: Prometheus scrapes and kubelet probes are requests too. Leave them out, or an idle store looks busy and probe 200s dilute the error ratio.
+- **`[1m]`**: shorter windows react faster but are noisier. With 5s scrapes, 1m is 12 samples per rate.
+
+The throughput panel splits the same rate by status class with `label_replace`:
+
+```promql
+sum by (class) (label_replace(rate(sports_store_http_requests_total{namespace="demo-apps", job="sports-store", route!~"/metrics|/livez|/healthz"}[1m]), "class", "${1}xx", "status", "(.).."))
+```
 
 ### 3.2 Latency percentile from a histogram
 
 ```promql
-histogram_quantile(0.95, sum by(le) (rate(payments_api_http_request_duration_seconds_bucket[1m]))) * 1000
+histogram_quantile(0.95, sum by (le) (rate(sports_store_http_request_duration_seconds_bucket{namespace="demo-apps", job="sports-store", route!~"/metrics|/livez|/healthz"}[1m]))) * 1000
 ```
 
-- **`* 1000`** to render in ms (the underlying metric is in seconds).
-- **`sum by(le)`** aggregates the bucket counters across all `(method, path)` labels, leaving only the bucket boundaries (`le`).
-- **Best-practice note**: histogram quantiles are estimates — accuracy depends on your bucket selection. If you need exact p99, use a *summary* metric instead (but summaries have their own trade-offs).
+- **`sum by (le)`** adds up the buckets across pods, methods and routes, keeping only the bucket bounds.
+- **`* 1000`** to show milliseconds.
+- Quantiles from a histogram are estimates within a bucket. Put bucket bounds near your SLO threshold so the estimate is accurate where it matters.
 
-### 3.3 Service errors with availability fallback
+### 3.3 Errors that include unavailability
 
-This is the killer query — combines server-emitted 5xx with Prometheus scrape availability:
+The *App errors* panel:
 
 ```promql
-((sum(rate(payments_api_http_requests_total{status=~"5.."}[1m]))
-  / clamp_min(sum(rate(payments_api_http_requests_total[1m])), 0.001)) or vector(0)) * 100
-+ (1 - (avg(avg_over_time(up{job="payments-api"}[1m])) or vector(1))) * 100
+clamp_max(((sum(rate(sports_store_http_requests_total{namespace="demo-apps", job="sports-store", route!~"/metrics|/livez|/healthz", status=~"5.."}[1m])) / clamp_min(sum(rate(sports_store_http_requests_total{namespace="demo-apps", job="sports-store", route!~"/metrics|/livez|/healthz"}[1m])), 0.001)) or vector(0)) + clamp_max((1 - (avg(avg_over_time(up{namespace="demo-apps", job="sports-store"}[1m])) or vector(0))) + (avg_over_time((sum(kube_deployment_status_replicas_available{namespace="demo-apps", deployment="sports-store"}) == bool 0)[1m:5s]) or vector(0)), 1), 1) * 100
 ```
 
-Parts:
+Three parts, added and capped at 100%:
 
-- `5xx_rate / total_rate * 100` — % of completed requests that errored.
-- `or vector(0)` — fallback to 0 when no traffic (avoids dividing by zero).
-- `1 - avg(avg_over_time(up[1m]))` — fraction of the last minute the target was unreachable.
-- `+` — adds them. **Why this matters**: pod-down faults (OOMKill, CrashLoopBackOff) never produce 5xx server-side because the server isn't running. The application's own counter shows 0% errors even during outages. The `up` term catches this.
-- `avg()` wrapping `avg_over_time` — collapses labels so the result pairs with the LHS for the `+`. Without it the labels don't match and the addition drops series.
+- **5xx share**: 5xx rate over total rate. `clamp_min(..., 0.001)` avoids dividing by zero; `or vector(0)` covers no traffic at all.
+- **Scrape availability**: `1 - avg(avg_over_time(up[1m]))`, the share of the last minute the app's targets were down. A process that is gone emits no 5xx.
+- **No Ready pod**: `avg_over_time((... == bool 0)[1m:5s])`, a subquery giving the share of the last minute with zero available replicas. This catches what `up` misses (§5.2).
 
-**Best-practice note**: every service-level error rate should pair 5xx with availability. Application metrics alone hide the worst kind of failure.
+**Best-practice note**: pair every service's error rate with an availability term. Application metrics alone hide the outages where the application isn't running or isn't receiving traffic.
 
-### 3.4 Gap-rendering during outages
+### 3.4 Which instance is the primary
+
+CloudNativePG exports `cnpg_pg_replication_in_recovery`, the result of `pg_is_in_recovery()`: 0 on the primary, 1 on a replica. Everything primary-specific on the dashboard builds on:
 
 ```promql
-sum(rate(payments_api_http_requests_total[1m])) and on() (avg(up{job="payments-api"}) == 1)
+(max by (pod) (cnpg_pg_replication_in_recovery{namespace="demo-apps", pod=~"sports-store-db-[0-9]+"}) == 0)
 ```
 
-- `and on() (up == 1)` returns LHS only when `up == 1` — when the target is unreachable, the entire expression returns nothing.
-- Combined with `connectNulls: false` on the time series chart, this **renders the line as a visible gap during outages** instead of a flat 0.
-- The flat-0 misrepresents "service is down" as "service is serving 0 RPS". The gap correctly says "we don't know".
+- `== 0` (a filter, not `== bool`) keeps only the primary's series.
+- `max by (pod)` merges series that differ only in `instance` (§5.4).
 
-In the shipped dashboard, the Throughput and Latency panels append `or on() vector(0)` to this expression, which turns the gap back into a 0 during an outage. Remove that suffix if you want the gap.
-
-### 3.5 Max across multiple resource dimensions
-
-PromQL doesn't have a native "max across vectors" operator. Use `label_replace` + `or` + `max by`:
+Use it with `and on (pod)` to restrict another metric to the primary. *Replicas streaming*:
 
 ```promql
-max by(pod) (
-  label_replace(memory_util_pct, "_kind", "memory", "", "")
-  or
-  label_replace(cpu_util_pct, "_kind", "cpu", "", "")
-)
+max(cnpg_pg_replication_streaming_replicas{namespace="demo-apps", pod=~"sports-store-db-[0-9]+"} and on (pod) (max by (pod) (cnpg_pg_replication_in_recovery{namespace="demo-apps", pod=~"sports-store-db-[0-9]+"}) == 0)) or vector(0)
 ```
 
-- Both sub-expressions produce per-pod values.
-- `label_replace` adds a `_kind` label that differs between them, so `or` keeps both vectors.
-- `max by(pod)` aggregates over `_kind`, picking the larger.
-- Result: the "worst saturated dimension" per pod.
+The same join gives commits, rollbacks and connections on the primary only. `count()` of it, compared with `< bool 1`, is the "no primary" term in the health score.
 
-### 3.6 Conditional series (limit appears only when relevant)
+*Primary changes (last 1h)*: a promotion is a drop of `in_recovery` from 1 to 0, which `resets()` counts like a counter reset:
 
 ```promql
-vector(100) and on() (max(saturation_pct) > 30)
+sum(resets((max by (pod) (cnpg_pg_replication_in_recovery{namespace="demo-apps", pod=~"sports-store-db-[0-9]+"}))[1h:5s])) or vector(0)
 ```
 
-- Returns a constant 100 only when the condition is true (any pod's saturation > 30%).
-- Returns nothing otherwise.
-- Renders an **adaptive limit line** — visible only when saturation is approaching dangerous levels, hidden when idle so the chart auto-scales to actual data.
+### 3.5 Database latency from the pooler
 
-The shipped Saturation panel draws its `limit` series with a plain `vector(100)`, so the line is always there (see §4.3). Swap in the expression above to make it adaptive.
-
-**Best-practice note — `>` vs `> bool`**:
-
-- `> 30` is a **filter**: returns the value if > 30, NOTHING otherwise.
-- `> bool 30` is a **boolean**: returns `1` or `0`, always something.
-
-Use `>` when you want to filter series in/out (e.g., for `and on()`). Use `> bool` when you want a 0/1 multiplier (e.g., for penalty calculations).
-
-### 3.7 Subtractive composite scoring
+Postgres has no per-query latency metric without `pg_stat_statements`. PgBouncer keeps per-database totals of query time and query count. Divide their rates:
 
 ```promql
-100
-  - ((CrashLoopBackOff_present > bool 0) * 50)
-  - ((max_memory_util > bool 0.5) * 20)
-  - ((error_rate > bool 0.01) * 30)
+(sum(rate(cnpg_pgbouncer_stats_total_query_time{namespace="demo-apps", pod=~"sports-store-db-pooler-.*", database="app"}[1m])) / clamp_min(sum(rate(cnpg_pgbouncer_stats_total_query_count{namespace="demo-apps", pod=~"sports-store-db-pooler-.*", database="app"}[1m])), 0.001)) / 1000
 ```
 
-- Each penalty fires `* points` when the condition is true.
-- Clamp final result with `clamp_min(..., 0)`.
-- **Best-practice note**: subtractive scoring is simpler than `min()` across health components. It also lets multiple problems compound (CrashLoopBackOff + memory saturation = lower score than either alone), which matches operator intuition.
+PgBouncer counts microseconds, hence `/ 1000`. The same division with `cnpg_pgbouncer_stats_total_wait_time` gives the time a client waited for a server connection. That line climbs during a failover and when the pool is exhausted, often before queries themselves get slower.
 
-### 3.8 "No data" → "0"
+### 3.6 Memory as a share of each container's limit
+
+*Memory per pod — % of limit*:
 
 ```promql
-sum(...) or vector(0)
+max by (pod) (container_memory_working_set_bytes{namespace="demo-apps", container=~"web|catalog", pod=~"sports-store-(catalog-)?[a-z0-9]+-[a-z0-9]+"}) / on (pod) max by (pod) (kube_pod_container_resource_limits{namespace="demo-apps", container=~"web|catalog", pod=~"sports-store-(catalog-)?[a-z0-9]+-[a-z0-9]+", resource="memory"}) * 100
 ```
 
-- `or vector(0)` returns 0 when the LHS produces no series.
-- Critical for stat panels — without it, an empty result renders as "No data" which looks like the panel is broken.
+- **Working set**, not RSS: it is the measure the kubelet uses for eviction and the closest cAdvisor metric to what the kernel compares with the limit. The alerts in §4.6 use it too.
+- **Share of the limit, not bytes.** The app's limit is 256Mi, the catalog's 128Mi. In bytes they'd need different thresholds; as a share, 100% means OOMKill for both, and one dashed line covers every pod.
+- **`max by (pod)` on both sides, then `/ on (pod)`**: cAdvisor and kube-state-metrics label the same container differently, so reduce both sides to `pod` before dividing (§5.3).
+- The pod regex (`sports-store-`, an optional `catalog-`, then the ReplicaSet hash and pod suffix) leaves out the loadgen pods.
 
-**Best-practice note**: every stat panel showing a count/aggregation should have `or vector(0)` (or `or vector(1)` if the safe default is 1 like with `up`). The exception: time-series panels where empty is meaningful (e.g., the gap-rendering case above).
+### 3.7 Counting OOMKills
+
+kube-state-metrics has no OOMKill counter. It has a restart counter and the reason the container last terminated. Multiply them (*OOMKills (last 15m)*):
+
+```promql
+(round(sum(increase(kube_pod_container_status_restarts_total{namespace="demo-apps", container=~"web|catalog", pod=~"sports-store-(catalog-)?[a-z0-9]+-[a-z0-9]+"}[15m]) * on (namespace, pod, container) group_left () (kube_pod_container_status_last_terminated_reason{namespace="demo-apps", container=~"web|catalog", pod=~"sports-store-(catalog-)?[a-z0-9]+-[a-z0-9]+", reason="OOMKilled"} == 1))) or vector(0))
+```
+
+- `last_terminated_reason{reason="OOMKilled"} == 1` exists only for containers whose last exit was an OOMKill; the multiplication keeps the restarts of exactly those.
+- `round()` because `increase()` extrapolates and returns fractions.
+- It is an approximation: if a container's latest exit had another reason, its earlier OOMKills drop out. Good enough for a tile; the `SportsStoreContainerOOMKilled` alert uses the same logic.
+
+### 3.8 Subtractive composite scoring
+
+Schematic (the real query is in `generate.py` and covers every term in §1.4):
+
+```promql
+clamp_min(100
+ - 50 * (app_pods_available < bool 1)
+ - 20 * (app_pods_available < bool on () app_pods_desired)
+ - 30 * (app_error_ratio > bool 0.01)
+ ...
+, 0)
+```
+
+- Each comparison uses `bool`, so it returns 0 or 1 and always exists; multiply by the penalty.
+- `or vector(0)` inside each term keeps one missing metric from emptying the whole score.
+- `clamp_max(a + b, 1)` merges two conditions into one penalty.
+- **Best-practice note**: subtracting is simpler than `min()` across components, and problems compound: a crash loop plus a lagging replica scores lower than either alone.
+
+**`>` vs `> bool`**: `> 0.5` is a **filter** that returns the value if true and nothing otherwise; use it with `and on (...)`. `> bool 0.5` is a **boolean** that always returns 1 or 0; use it for multipliers. Mixing them up gives a conditional series that shows all the time, or a penalty that never applies.
+
+### 3.9 "No data" → "0"
+
+```promql
+sum(kube_deployment_status_replicas_available{namespace="demo-apps", deployment="sports-store"}) or vector(0)
+```
+
+`or vector(0)` returns 0 when the left side has no series. Without it, *App pods ready* would say "No data" exactly when no pod is available, the moment it matters most. Every stat tile on the dashboard has a fallback.
+
+### 3.10 Patterns we didn't use, but you might
+
+**Gaps during outages**: `... and on () (avg(up{job="sports-store"}) == 1)` drops a series while the target is down; with `connectNulls: false` (set on every time series panel) the chart shows a gap, "we don't know", instead of a flat 0. **Conditional limit lines**: `vector(100) and on () (max(saturation_pct) > 30)` draws the 100% line only when something gets close, so an idle panel auto-scales. The shipped panels use neither: §3.3 already shows outages as errors, and the limit line is a plain `vector(100)`.
 
 ---
 
 ## 4. Dashboard layout decisions
 
-### 4.1 The hierarchy: top-down narrative
+### 4.1 Top-down narrative
+
+Six collapsible rows:
 
 ```
-Topology                  — what is this cluster (text panel)
-4 cluster-state stats     — at-a-glance count panel row
-Composite Health (large)  — the single headline number
-LTES golden signals       — the four primary detection panels
-Detail rows               — drill-down panels by category
-Agent self-health         — does the detection system work?
+Overview                   topology text, 8 state tiles, Composite Health Score
+App — golden signals       L, T, E, S for the web app
+Pods & memory              OOMKills, crash loops, memory % of limit, restarts
+Catalog & cache            hit ratio, read delay, Postgres reads; then L, T, E, S
+Postgres — golden signals  L, T, E, S for the database
+Details                    instance roles, primary timeline, lag, PgBouncer, app pool, orders, routes
 ```
 
-The order matches **how an operator would investigate an alert**:
+The order follows an investigation: is anything wrong (health score), is the store serving (app), is a pod dying (pods & memory), is it a dependency (catalog, Postgres), and which instance or route (details).
 
-1. "Is anything wrong?" → Composite Health
-2. "What signal is failing?" → LTES row
-3. "Which pod / what reason?" → Detail rows (waiting reasons, restart counts)
-4. "Is the detector itself OK?" → Agent self-health
+The topology panel at the top names every component, where its metrics come from, and the row where each failure scenario shows up: `oomkill.sh` and `slow-leak.sh` in *Pods & memory*, `cache-outage.sh` in *Catalog & cache*, `bad-config.sh` and `bad-db-secret.sh` in *App — golden signals*.
 
-### 4.2 Panel real estate budget
+### 4.2 Panel budget
 
-Each panel earns its place:
+The Overview row has eight tiles of width 3 (app pods ready, catalog pods ready, cache ready, Postgres instances up, replicas streaming, max replication lag, primary changes in the last hour, firing alerts), each answering one question with a colour, and the full-width health score below them. Golden signal rows are four panels of width 6, always L, T, E, S, so your eye knows where to look in every row. Details sit at the bottom, for drill-down only.
 
-- **Headline panels (full-width, h=4)**: Composite Health. One number, no drill-down needed.
-- **Golden signals row (4× w=6, h=9)**: LTES — the primary detection layer.
-- **Detail panels (varies)**: per-category drill-down. Removed redundancy ruthlessly (memory utilization % and per-app memory panels were merged into Saturation + Memory growth rate).
+36 panels don't fit on one screen. The rows collapse, and the Overview row alone answers "is anything wrong?". Not everything exported gets a panel: the in-flight gauge, the revenue and cart counters and the leak gauges are scraped but not shown.
 
-**Best-practice note**: a dashboard with 50 panels is unreadable. Aim for **one screenful** when the dashboard is loaded — viewers shouldn't need to scroll to know if the cluster is healthy. We landed at 23 panels in 62 grid rows, which fits a 1080p browser at 80% zoom.
+### 4.3 The "Pods & memory" row
 
-### 4.3 Adaptive y-axis with conditional limit lines
+This row exists because the two memory scenarios fail differently:
 
-For memory / saturation panels: we removed fixed `max: 100` from the y-axis so the panel auto-scales to actual data, and added a `vector(100)` series named `limit`, styled as a red dashed line (a `querySettings` entry for that query: fixed red, `lineStyle: dashed`, no fill).
+- `oomkill.sh` sets `demo_settings.oomkill_pod` to one web pod's name. That pod passes its 256Mi limit about 30 seconds after it starts leaking, is OOMKilled, restarts in place, leaks again, and ends in CrashLoopBackOff. The other pod keeps serving, so *App errors* barely moves. The signals are here: a sawtooth in *Memory per pod*, *OOMKills (last 15m)* and *Pods crash-looping* counting up, restarts per minute.
+- `slow-leak.sh` makes both catalog pods leak toward their 128Mi limit over about 6 minutes. Nothing fails until the OOMKill; the only early signal is two straight lines climbing toward 100% in *Memory per pod*.
 
-In the shipped dashboard that series is the plain `vector(100)`, so the line is always drawn and the y-axis always reaches 100%. With the conditional series from §3.6 instead, the panel behaves like this:
+*Memory per pod* and *Container restarts — per minute* put their legends on the right (table mode, last and max), so you can read which pod is climbing or restarting.
 
-| Cluster state | Y-axis range | Limit line |
+### 4.4 Limit lines and y-axes
+
+Every saturation panel has a `vector(100)` series named `limit`, drawn as a red dashed line with no fill: a `querySettings` entry with fixed red, `lineStyle: dashed` and `areaOpacity: 0`, which `ts(..., limit_index=...)` in `generate.py` adds. Because every saturation metric is a percentage of its own limit, the same line means "out of room" on every panel. Y-axes start at 0 and otherwise auto-scale, which is what you want for absolute values (bytes, counts) too.
+
+### 4.5 Positive empty states and legends
+
+For tiles where 0 is the goal (*OOMKills*, *Pods crash-looping*, *Firing alerts*, *Primary changes*), the default colour is green and the first threshold step is yellow or red. With `or vector(0)`, a healthy cluster shows green zeros instead of "No data".
+
+The *Instance roles* table uses an instant query (`instant: true`) and cell rules that show the value 0 as "★ primary" and 1 as "replica". An instance that is down is missing from the table, as the panel description says.
+
+Every stat tile sets `legendMode: "on"` to print its series name (`ready`, `up`, `lag`, `score`) above the number. Time series panels use a `table` legend at `size: "medium"`. A bottom legend at `"small"` shows only 3 rows and hides the rest behind a scroll, which can hide the very pod that is failing; the per-pod and detail panels put the legend on the right, where it gets the full panel height.
+
+### 4.6 Alerts next to the dashboard
+
+A dashboard needs someone looking at it. The chart's [`templates/alerts.yaml`](../demo-cluster/apps/sports-store/chart/templates/alerts.yaml) adds four rules for the web and catalog containers:
+
+| Alert | Fires when | `for` |
 |---|---|---|
-| Idle (5-15% util) | Auto-fits to ~15% | Not drawn — values clearly visible |
-| Climbing fault (30%+) | Auto-stretches | Red dashed 100% appears — dramatic ceiling |
-| Near OOM (80%+) | 0-100% | Saturation lines climbing toward visible limit |
+| `SportsStoreMemoryGrowing` | the memory trend reaches the limit within 10 minutes, and usage is above 40% of the limit | 1m |
+| `SportsStoreMemoryNearLimit` | memory above 80% of the limit | none |
+| `SportsStoreContainerOOMKilled` | a restart in the last 10 minutes, and the last termination reason is OOMKilled | none |
+| `SportsStorePodCrashLooping` | the container is waiting in CrashLoopBackOff | 1m |
 
-**Best-practice note**: fixed 0-100 ranges are great for percentages but terrible for absolute values. For absolute (MiB, count, etc.) always auto-scale. The conditional-limit pattern gives you "auto-scale when idle, full range when stressed" — best of both.
-
-### 4.4 Positive empty states
-
-A "No data" message looks like an error. For stat panels where 0 is the goal state, the query falls back to 0:
+`SportsStoreMemoryGrowing` is the early warning for a slow leak. As `helm template` renders it:
 
 ```promql
-sum(kube_pod_container_status_waiting_reason{namespace="demo-apps", reason="CrashLoopBackOff"} == 1) or vector(0)
+max by (namespace, pod, container) (predict_linear(container_memory_working_set_bytes{namespace="demo-apps", container=~"web|catalog", pod=~"sports-store-(catalog-)?[a-z0-9]+-[a-z0-9]+"}[3m], 600))
+> on (namespace, pod, container) max by (namespace, pod, container) (kube_pod_container_resource_limits{namespace="demo-apps", container=~"web|catalog", pod=~"sports-store-(catalog-)?[a-z0-9]+-[a-z0-9]+", resource="memory"})
+and on (namespace, pod, container)
+max by (namespace, pod, container) (container_memory_working_set_bytes{namespace="demo-apps", container=~"web|catalog", pod=~"sports-store-(catalog-)?[a-z0-9]+-[a-z0-9]+"}) / on (namespace, pod, container) max by (namespace, pod, container) (kube_pod_container_resource_limits{namespace="demo-apps", container=~"web|catalog", pod=~"sports-store-(catalog-)?[a-z0-9]+-[a-z0-9]+", resource="memory"}) > 0.4
 ```
 
-The CrashLoopBackOff tile then shows a green `0` when healthy, not "No data". **Empty becomes a meaningful "everything's fine" signal, not an error.**
+- `predict_linear(...[3m], 600)` fits a line through the last 3 minutes and extrapolates 10 minutes ahead.
+- The floor (`> 0.4`, `monitoring.alerts.memoryGrowingMinRatio` in the chart values) keeps a freshly started container, whose memory always ramps up at first, from tripping it.
+- In the slow-leak scenario it fires at about 55% of the limit, roughly 2.5 minutes before the OOMKill; `SportsStoreMemoryNearLimit` follows at 80%.
+- `SportsStoreMemoryNearLimit` has no `for`: cAdvisor reports memory every 10-15 seconds, so a fast leak spends only one or two samples above 80%.
 
-Tables need a different trick: Perses has no custom "no value" text, so an empty table says "No data". The Active fault states query adds a fallback row only when nothing is failing, and a cell rule turns it into a green "✓ All containers running":
-
-```promql
-(kube_pod_container_status_waiting_reason{namespace="demo-apps"} == 1)
-  or on() label_replace(vector(0), "pod", "all-running", "", "")
-```
-
-The `pod` column maps the value `all-running` to that text. The query sets `instant: true`, so the table reads only the latest sample. Without it, on Perses v0.55 the table kept showing the fallback row during a fault.
-
-Watch the legend size too. A Perses table legend at the bottom of a panel shows 3 rows at `size: "small"` and 5 at `"medium"`, and hides the rest behind a scroll, so a 5-pod panel can hide the very pod that is failing. The dashboard uses `"medium"` and puts the legend on the right of wide panels, where it gets the full panel height. The five top tiles (Demo apps healthy to Composite Health Score) set `legendMode: "on"` to print their series name (`ready`, `pods`, `kills`) above the number; the K8sGPT agent tiles leave it off, since their titles already name the signal.
-
-### 4.5 Two health scores (not one)
-
-We expose:
-
-- **Cluster Composite Health** — golden signals + waiting states + readiness. "Is anything wrong?"
-- **K8sGPT agent self-health** — `failed_backend_ai_calls` rate + `reconcile_error_count` rate. "Is the detector working?"
-
-Both must be ≥ 80 for the system's value to hold. A green cluster with a red agent = blind to faults. A green agent with a red cluster = expected during an incident.
+When `SLACK_WEBHOOK_URL` is set, [`alertmanager-slack-values.yaml`](../demo-cluster/helm/alertmanager-slack-values.yaml) routes only `SportsStoreMemoryGrowing` and `SportsStoreContainerOOMKilled` to Slack, grouped per container with a 24h repeat interval. The other two resolve and fire again on every crash-loop cycle and would flood the channel. CloudNativePG's chart ships the Postgres alerts. All of them count in the *Firing alerts* tile, `count(ALERTS{namespace="demo-apps", alertstate="firing"}) or vector(0)`.
 
 ---
 
 ## 5. Gotchas we hit
 
-A list of stumbling blocks in the build, with the fixes. If you replicate this setup you'll probably hit at least three.
+### 5.1 Monitors that Prometheus ignores
 
-### 5.1 ServiceMonitor missing `release` label
+**Symptom**: the Service exposes `/metrics`, but the target never appears in Prometheus.
+**Cause**: by default kube-prometheus-stack's Prometheus selects only monitors labelled `release: prometheus-stack`. Third-party charts (CloudNativePG, Valkey) don't add it.
+**Fix**: add the label to every monitor, or set the `*SelectorNilUsesHelmValues: false` values (§2.3), as the demo does.
 
-**Symptom**: Service exposes `/metrics`, target not visible in Prometheus.
-**Cause**: Default kube-prometheus-stack Prometheus selects ServiceMonitors with `release: prometheus-stack` label. Missing label = invisible.
-**Fix**: Add label, restart Prometheus pod to force re-discovery.
+### 5.2 Alive is not the same as serving
 
-### 5.2 `up` only exists for Prometheus-scraped targets
-
-**Symptom**: `up{job="catalog-svc"}` returns nothing.
-**Cause**: catalog-svc has no /metrics endpoint, so no ServiceMonitor, so no scrape target, so no `up` series.
-**Fix**: For non-instrumented services use `kube_pod_status_ready{condition="true"}` from kube-state-metrics — always emitted for every pod.
+**Symptom**: the store is down, but `up == 1` and the 5xx rate is 0.
+**Cause**: in the `bad-db-secret.sh` scenario the app process runs but fails its readiness check, so the Service has no endpoints. Prometheus still scrapes every pod behind the Service, Ready or not, so `up` stays 1; and no request reaches the app, so nothing counts a 5xx.
+**Fix**: include `kube_deployment_status_replicas_available` in the availability term (§3.3) and in the score.
 
 ### 5.3 PromQL label-set mismatch on division
 
-**Symptom**: Query like `(metric_a / metric_b) * 100` errors with **"multiple matches for labels: many-to-one matching must be explicit"**.
-**Cause**: LHS and RHS have different label sets, and PromQL can't auto-resolve the mapping.
-**Fix**: Aggregate both sides first:
+**Symptom**: `(metric_a / metric_b) * 100` returns nothing, or fails with "many-to-one matching must be explicit".
+**Cause**: the two sides carry different labels. `container_memory_working_set_bytes` (cAdvisor) and `kube_pod_container_resource_limits` (kube-state-metrics) both have `pod`, but their `instance`, `job` and other labels differ.
+**Fix**: aggregate both sides to the labels you want, then join on them, as in §3.6: `max by (pod) (a) / on (pod) max by (pod) (b)`.
 
-```promql
-max(
-  sum by(namespace, pod, container) (metric_a)
-  / on(namespace, pod, container)
-  sum by(namespace, pod, container) (metric_b)
-)
-```
+### 5.4 Series split when a pod gets a new IP
 
-The `sum by(...)` canonicalizes labels so the `on(...)` join becomes unambiguous.
+**Symptom**: a join on `pod` fails with duplicate series right after a restart or failover.
+**Cause**: the `instance` label is the pod IP, so for a while the old and new series both exist under the same `pod`.
+**Fix**: `max by (pod) (...)` before joining, as in the primary detection (§3.4).
 
-### 5.4 `> bool` vs `>` confusion
+### 5.5 Counting events from counters
 
-**Symptom**: Conditional series renders all the time, even when the condition is "false".
-**Cause**: `> bool 30` returns `0` (always exists). For `and on()` filtering you need the value to be *absent* when false, which is what plain `>` does.
-**Fix**: Use `> 30` (filter), not `> bool 30` (multiplier).
+**Symptom**: a restart or OOMKill count shows 0.83 or 2.4.
+**Cause**: `increase()` extrapolates to the edges of the window, so it rarely returns a whole number.
+**Fix**: `round()` the result for counts (§3.7), and pick a window that covers the event you want to count (15m for the tile, 5m in the health score, 10m in the alert).
 
-### 5.5 Stat panel shows "No data" but query returns value
+### 5.6 Stat panel shows "No data" or a stale value
 
-**Symptom**: Direct query against Prometheus returns `100`, panel renders "No data".
-**Cause**: Stat panels with complex expressions sometimes fail to reduce a range query result.
-**Fix**: The StatChart reduces the range result with `calculation: "last-number"`, which skips the trailing nulls, and a `PrometheusTimeSeriesQuery` takes `instant: true` when you need a single sample.
+**Symptom**: the query returns a value in Prometheus, but the tile says "No data" or lags a minute behind.
+**Cause**: the range result ends in nulls, or the Perses datasource has no `scrapeInterval` and queries with a 1m step.
+**Fix**: `calculation: "last-number"` on every StatChart (it skips trailing nulls), and `scrapeInterval: 5s` on the datasource (§2.2).
 
-### 5.6 Counter metric flapping during pod restarts
+### 5.7 Breaking a pod through the Deployment spec doesn't break it
 
-**Symptom**: `rate(restarts_total[1m])` returns 0 even though kubectl shows restart count climbing.
-**Cause**: Counter resets to 0 each time the pod is recreated. `rate()` handles single resets but a sequence of resets within the window confuses it.
-**Fix**: Use `increase()` over a longer window, OR use the absolute counter value over time rather than rate.
+**Symptom**: you change the Deployment so its pods run out of memory, and the existing pods keep serving; only a new, failing pod appears and the rollout stalls.
+**Cause**: the chart's rolling updates use `maxSurge: 1, maxUnavailable: 0`. Kubernetes starts the new pod first and keeps the old ones until it is Ready.
+**Fix**: break running pods through runtime data, not the pod spec. The scenarios write to a `demo_settings` row in Postgres, which every pod reads at startup and every 30 seconds. `oomkill.sh` puts one pod's name in `oomkill_pod`; that pod (matched by its hostname) leaks, and because the setting lives in Postgres, the restarted container leaks again. See [`internal/leak/leak.go`](../demo-cluster/apps/sports-store/internal/leak/leak.go).
 
-### 5.7 kube-prometheus-stack default scrape too slow for dashboards
+### 5.8 *Firing alerts* never reaches 0 on kind
 
-**Symptom**: Dashboard refresh is 5s but charts update every 30s.
-**Cause**: Prometheus scrape is 30s by default — the data isn't updated more often than that.
-**Fix**: Lower scrape interval in helm values (see §2.2).
+**Symptom**: the tile is red on a healthy cluster.
+**Cause**: CloudNativePG's `CNPGClusterInstancesOnSameNode` fires, correctly: all three Postgres instances share the single kind node.
+**Fix**: nothing to fix in the demo; know the baseline. In production, spread the instances across nodes.
 
-### 5.8 Rolling update protects fault scenarios
+### 5.9 Perses silently keeps the old dashboard
 
-**Symptom**: Trigger OOMKill via deployment env var change, but the existing pod stays serving traffic and only a new (failing) pod appears.
-**Cause**: With `replicas=1` and default RollingUpdate strategy, Kubernetes creates the new pod first and waits for Ready before terminating the old.
-**Fix**: For demo purposes, trigger OOMKill on the *running* pod (we hit `/allocate` directly). Don't change the deployment spec.
+**Symptom**: you regenerated and re-applied the dashboard, and the UI still shows the old one.
+**Cause**: Perses rejects an invalid resource with a log line and keeps the last good version.
+**Fix**: `kubectl --context kind-demo-cluster -n monitoring logs perses-0 -c perses`. `up.sh` checks this for you (§2.6).
 
 ---
 
 ## 6. What we'd change for production
 
-The demo cluster takes shortcuts a real production setup wouldn't. Specifically:
-
 | Demo | Production |
 |---|---|
 | 5s scrape interval | 15-30s (cost) |
-| 6h retention | 15d (Prometheus) → 1y (Thanos / Mimir / remote-write) |
+| 6h retention | 15d in Prometheus, 1y in Thanos / Mimir / remote-write |
 | Local kube-prometheus-stack | Managed Prometheus or self-hosted Mimir |
-| Chart's default alert rules, no Alertmanager receivers | Rules tuned to your SLOs, with PagerDuty / OpsGenie routing |
-| Single replica per app | HPA + multiple replicas, PodDisruptionBudgets |
-| Slack webhook for K8sGPT | Alertmanager → routing tree → ticketing system |
-| Composite Health for human eyes | + alert rule that pages when score < 70 for > 5m |
-| No multi-tenant labels | `cluster`, `team`, `service` labels on everything |
-| Saturation thresholds at 50/80% | Per-service thresholds tied to SLO budget |
+| Prometheus selects every monitor in the cluster | `release` label selector, or per-team namespace selectors |
+| Four app alerts, two routed to Slack | Alerts tied to SLOs and error budgets, routed to an on-call tool |
+| All Postgres instances on one node | Spread across nodes and zones |
+| Composite Health for human eyes | Plus an alert when the score stays below 70 for 5 minutes |
+| One namespace, no tenant labels | `cluster`, `team`, `service` labels on everything |
+| Fixed thresholds (1% errors, 500 ms p95, 80% memory) | Per-service thresholds from the SLO |
 
-The dashboard JSON, queries, and patterns transfer 1:1. The infrastructure layer is what changes.
+The generator, the queries and the patterns transfer as they are. The infrastructure around them is what changes.
 
 ---
 
 ## 7. References & further reading
 
-- Google SRE book, [Chapter 6 — Monitoring Distributed Systems](https://sre.google/sre-book/monitoring-distributed-systems/) — the golden signals framework.
-- [Prometheus Best Practices](https://prometheus.io/docs/practices/) — official metric naming, labeling, alerting.
-- [kube-prometheus-stack docs](https://github.com/prometheus-community/helm-charts/tree/main/charts/kube-prometheus-stack) — the helm chart we use.
-- [Perses docs](https://perses.dev/perses/docs/) — the dashboard and datasource resources, provisioning, and the panel plugins.
-- [PromQL operators reference](https://prometheus.io/docs/prometheus/latest/querying/operators/) — including the `and`, `or`, `bool` semantics that catch out most people.
+- Google SRE book, [Chapter 6 — Monitoring Distributed Systems](https://sre.google/sre-book/monitoring-distributed-systems/): the golden signals.
+- [Prometheus Best Practices](https://prometheus.io/docs/practices/): metric naming, labels, alerting.
+- [PromQL operators reference](https://prometheus.io/docs/prometheus/latest/querying/operators/): `and`, `or`, `on`, `group_left` and `bool`.
+- [kube-prometheus-stack](https://github.com/prometheus-community/helm-charts/tree/main/charts/kube-prometheus-stack): the Helm chart we use.
+- [CloudNativePG monitoring](https://cloudnative-pg.io/documentation/current/monitoring/): the `cnpg_*` metrics, PodMonitors and the PgBouncer exporter.
+- [CloudNativePG cluster chart](https://github.com/cloudnative-pg/charts/tree/main/charts/cluster): the chart's monitoring values.
+- [Perses docs](https://perses.dev/perses/docs/): dashboard and datasource resources, provisioning, panel plugins.
 
 ---
 
@@ -562,15 +529,21 @@ The dashboard JSON, queries, and patterns transfer 1:1. The infrastructure layer
 
 | File | What's in it |
 |---|---|
-| [`demo-cluster/perses/demo-cluster-overview.json`](../demo-cluster/perses/demo-cluster-overview.json) | The full Perses dashboard — 23 panels. Use as a template. |
+| [`demo-cluster/perses/generate.py`](../demo-cluster/perses/generate.py) | The dashboard generator: every panel, query, threshold and the health score. Edit this. |
+| [`demo-cluster/perses/demo-cluster-overview.json`](../demo-cluster/perses/demo-cluster-overview.json) | The generated Perses dashboard, 36 panels. |
 | [`demo-cluster/perses/`](../demo-cluster/perses/) | The Perses project and Prometheus datasource next to it. |
-| [`demo-cluster/helm/prometheus-stack-values.yaml`](../demo-cluster/helm/prometheus-stack-values.yaml) | Prometheus + Alertmanager tuning. |
+| [`demo-cluster/apps/sports-store/metrics.go`](../demo-cluster/apps/sports-store/metrics.go) | Web app metrics: HTTP middleware, pgx pool collector, business counters. |
+| [`demo-cluster/apps/sports-store/cmd/catalog/metrics.go`](../demo-cluster/apps/sports-store/cmd/catalog/metrics.go) | Catalog service metrics: cache lookups, Postgres reads, pool. |
+| [`demo-cluster/apps/sports-store/internal/leak/leak.go`](../demo-cluster/apps/sports-store/internal/leak/leak.go) | The memory leak behind the OOMKill and slow-leak scenarios. |
+| [`demo-cluster/apps/sports-store/chart/templates/monitoring.yaml`](../demo-cluster/apps/sports-store/chart/templates/monitoring.yaml), [`catalog.yaml`](../demo-cluster/apps/sports-store/chart/templates/catalog.yaml) | The app and catalog ServiceMonitors. |
+| [`demo-cluster/apps/sports-store/chart/templates/alerts.yaml`](../demo-cluster/apps/sports-store/chart/templates/alerts.yaml) | The four `SportsStore*` alert rules. |
+| [`demo-cluster/apps/sports-store/chart/values.yaml`](../demo-cluster/apps/sports-store/chart/values.yaml) | Resource limits, alert thresholds, CloudNativePG PodMonitors, Valkey exporter. |
+| [`demo-cluster/helm/prometheus-stack-values.yaml`](../demo-cluster/helm/prometheus-stack-values.yaml) | Prometheus scrape interval, retention, monitor selectors. |
+| [`demo-cluster/helm/alertmanager-slack-values.yaml`](../demo-cluster/helm/alertmanager-slack-values.yaml) | Alertmanager routing to Slack. |
 | [`demo-cluster/helm/perses-values.yaml`](../demo-cluster/helm/perses-values.yaml) | Perses: provisioning sidecar, no auth, 15s reload. |
-| [`demo-cluster/helm/k8sgpt-values.yaml`](../demo-cluster/helm/k8sgpt-values.yaml) | K8sGPT operator config — `serviceMonitor.additionalLabels` includes the `release` fix. |
-| [`demo-cluster/manifests/payments-api/`](../demo-cluster/manifests/payments-api/) | Go app + Dockerfile + Deployment + ServiceMonitor — the LTE-instrumented service template. |
-| [`demo-cluster/manifests/recommend-svc/`](../demo-cluster/manifests/recommend-svc/) | Python equivalent. |
-| [`demo-cluster/scripts/trigger-oomkill.sh`](../demo-cluster/scripts/trigger-oomkill.sh), [`trigger-slowleak.sh`](../demo-cluster/scripts/trigger-slowleak.sh) | The two faults the dashboard is built to show. |
+| [`demo-cluster/scripts/up.sh`](../demo-cluster/scripts/up.sh) | `do_dashboard`: loads `perses/` into the ConfigMap and waits for Perses to accept it. |
+| [`demo-cluster/scenarios/`](../demo-cluster/scenarios/) | The failure scenarios the dashboard is built to show. |
 
 ---
 
-*This document is a living artifact. As we learn more from running the demo, expect updates with new gotchas, query patterns, and best-practice refinements. If you spot a mistake or have a better pattern, open an issue.*
+*This document changes as the demo does. If you spot a mistake or have a better pattern, open an issue.*

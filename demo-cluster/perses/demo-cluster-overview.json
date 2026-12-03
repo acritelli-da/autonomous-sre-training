@@ -6,10 +6,10 @@
   },
   "spec": {
     "display": {
-      "name": "Demo Cluster — Fault Detection & Handling",
-      "description": "Fault detection and handling for the demo cluster. One panel per sample app + cluster-level health stats + K8sGPT activity signals."
+      "name": "Summit Sports — Health & Golden Signals",
+      "description": "Health and golden signals (latency, throughput, errors, saturation) for the sports-store app, its Valkey-cached catalog service and its CloudNativePG Postgres cluster."
     },
-    "duration": "2m",
+    "duration": "15m",
     "refreshInterval": "5s",
     "variables": [],
     "panels": {
@@ -17,22 +17,24 @@
         "kind": "Panel",
         "spec": {
           "display": {
-            "name": "Topology & services"
+            "name": "Topology & signals",
+            "description": "What runs in the demo-apps namespace and where each signal comes from."
           },
           "plugin": {
             "kind": "Markdown",
             "spec": {
-              "text": "### Sample apps — `demo-apps` namespace (instrumented with golden signals)\n\n| App | Stack | Limit | /metrics | Role | Fault trigger |\n|---|---|---|---|---|---|\n| 🔴 `payments-api`   | Go     | 128Mi | ✓ | **OOMKill victim**     | `./scripts/trigger-oomkill.sh` → allocates past the limit in the running container after every restart → CrashLoopBackOff |\n| 🟡 `recommend-svc`  | Python | 128Mi + 128Mi `leak-fixture` sidecar | ✓ | **Slow-leak victim**   | `./scripts/trigger-slowleak.sh` → the sidecar's memory climbs 20 MB/min until it is OOMKilled (invisible to K8sGPT until then) |\n| 🟢 `catalog-svc`    | nginx  | 64Mi  | — | **Healthy control**    | none — no traffic, always green |\n| ⚙️ `loadgen`        | curl   | 32Mi  | — | **Traffic generator**  | runs continuously, ~2 req/sec each to payments-api and recommend-svc `/healthz` |\n\n### Detection layers\n\n- **Golden signals (L · T · E · S)** — Throughput / Latency / Errors panels show signs of fault *regardless of root cause*. The Composite Health Score combines them into one 0-100 number — the always-on, root-cause-agnostic detector.\n- **K8sGPT** (`k8sgpt-system`) — scans the `demo-apps` Pods and writes a Result per finding (`kubectl get results -n k8sgpt-system`). With an LLM configured it adds an AI explanation; with a Slack webhook it posts each new Result. Specific, after-the-fact.\n- **watcher** (`k8sgpt-system`) — writes a Result when a ConfigMap labelled `k8sgpt-detection-pack.io/critical=true` is created, changed or deleted.\n\n### Observability — `monitoring` namespace\n\n- **kube-prometheus-stack** — Prometheus (6h retention) + Alertmanager + kube-state-metrics + node-exporter. App `/metrics` scraped via per-app **ServiceMonitor**.\n- **Perses** — this dashboard. Loaded from a labelled ConfigMap by the Perses provisioning sidecar; source: `demo-cluster/perses/demo-cluster-overview.json`."
+              "text": "### Summit Sports — `demo-apps` namespace\n\n| Component | What it is | Redundancy | Metrics |\n|---|---|---|---|\n| 🛒 `sports-store` | Go web app (chi) | 2 replicas, PDB | `sports_store_*` on `/metrics` (ServiceMonitor): requests, latency histogram, in-flight, DB pool, orders |\n| 📦 `sports-store-catalog` | Catalog service: home page products, cache-aside over Postgres | 2 replicas, PDB | `sports_store_catalog_*` (ServiceMonitor): cache hits/misses, Postgres read time, requests |\n| ⚡ `sports-store-valkey` | Valkey, catalog cache (5s TTL, no persistence) | 1 replica; if down the catalog reads Postgres | `redis_*` from redis_exporter (ServiceMonitor) |\n| 🔀 `sports-store-db-pooler-rw` | PgBouncer, routes to the current primary | 2 replicas | `cnpg_pgbouncer_*` (PodMonitor): query/wait time, waiting clients |\n| 🐘 `sports-store-db-1..3` | CloudNativePG Postgres 17 | 1 primary + 2 sync-quorum replicas, auto-failover | `cnpg_*` (PodMonitor): up, replication, transactions, backends; CNPG alert rules |\n| ⚙️ `sports-store-loadgen` | 6 curl shoppers | — | drives ~25 req/s and ~1 order/s |\n\n**Read top-down:** the **Composite Health Score** says whether anything is wrong; the **golden signal** rows (Latency · Throughput · Errors · Saturation) say which signal for the app and for Postgres; **Details** show which instance. The failure scenarios in `scenarios/` each show up here: `oomkill.sh` and `slow-leak.sh` in **Pods & memory**, `cache-outage.sh` in **Catalog & cache**, `bad-config.sh` and `bad-db-secret.sh` in **App — golden signals** (errors).\n"
             }
-          }
+          },
+          "queries": []
         }
       },
-      "apps_healthy": {
+      "app_ready": {
         "kind": "Panel",
         "spec": {
           "display": {
-            "name": "Demo apps healthy",
-            "description": "Number of pods in demo-apps currently Ready"
+            "name": "App pods ready",
+            "description": "Available replicas of the web app Deployment (kube-state-metrics). Red = none, so the store is down."
           },
           "plugin": {
             "kind": "StatChart",
@@ -42,7 +44,6 @@
                 "unit": "decimal"
               },
               "colorMode": "background_solid",
-              "legendMode": "on",
               "thresholds": {
                 "defaultColor": "#f2495c",
                 "steps": [
@@ -51,11 +52,13 @@
                     "color": "#fade2a"
                   },
                   {
-                    "value": 3,
+                    "value": 2,
                     "color": "#73bf69"
                   }
                 ]
-              }
+              },
+              "sparkline": {},
+              "legendMode": "on"
             }
           },
           "queries": [
@@ -69,7 +72,7 @@
                       "kind": "PrometheusDatasource",
                       "name": "prometheus"
                     },
-                    "query": "sum(kube_pod_status_ready{namespace=\"demo-apps\", condition=\"true\"} == 1) or vector(0)",
+                    "query": "sum(kube_deployment_status_replicas_available{namespace=\"demo-apps\", deployment=\"sports-store\"}) or vector(0)",
                     "seriesNameFormat": "ready"
                   }
                 }
@@ -78,12 +81,12 @@
           ]
         }
       },
-      "crashloop": {
+      "catalog_ready": {
         "kind": "Panel",
         "spec": {
           "display": {
-            "name": "CrashLoopBackOff",
-            "description": "Containers currently waiting in CrashLoopBackOff. Falls back to 0 when no pods match — keeps the panel showing a green '0' instead of 'No data' when everything is healthy."
+            "name": "Catalog pods ready",
+            "description": "Available replicas of the catalog service. Red = none, so the home page fails."
           },
           "plugin": {
             "kind": "StatChart",
@@ -93,7 +96,311 @@
                 "unit": "decimal"
               },
               "colorMode": "background_solid",
-              "legendMode": "on",
+              "thresholds": {
+                "defaultColor": "#f2495c",
+                "steps": [
+                  {
+                    "value": 1,
+                    "color": "#fade2a"
+                  },
+                  {
+                    "value": 2,
+                    "color": "#73bf69"
+                  }
+                ]
+              },
+              "sparkline": {},
+              "legendMode": "on"
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "sum(kube_deployment_status_replicas_available{namespace=\"demo-apps\", deployment=\"sports-store-catalog\"}) or vector(0)",
+                    "seriesNameFormat": "ready"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "cache_up": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Cache (Valkey) ready",
+            "description": "Available Valkey pods. 0 = no cache: the catalog still works but reads Postgres on every request."
+          },
+          "plugin": {
+            "kind": "StatChart",
+            "spec": {
+              "calculation": "last-number",
+              "format": {
+                "unit": "decimal"
+              },
+              "colorMode": "background_solid",
+              "thresholds": {
+                "defaultColor": "#f2495c",
+                "steps": [
+                  {
+                    "value": 1,
+                    "color": "#73bf69"
+                  }
+                ]
+              },
+              "sparkline": {},
+              "legendMode": "on"
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "(sum(kube_deployment_status_replicas_available{namespace=\"demo-apps\", deployment=\"sports-store-valkey\"}) or vector(0))",
+                    "seriesNameFormat": "ready"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "db_up": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Postgres instances up",
+            "description": "Instances whose exporter reports Postgres up (cnpg_collector_up). 3 = full redundancy; 2 = still writable (sync quorum ANY 1); 1 = writes block until a replica returns."
+          },
+          "plugin": {
+            "kind": "StatChart",
+            "spec": {
+              "calculation": "last-number",
+              "format": {
+                "unit": "decimal"
+              },
+              "colorMode": "background_solid",
+              "thresholds": {
+                "defaultColor": "#f2495c",
+                "steps": [
+                  {
+                    "value": 2,
+                    "color": "#fade2a"
+                  },
+                  {
+                    "value": 3,
+                    "color": "#73bf69"
+                  }
+                ]
+              },
+              "sparkline": {},
+              "legendMode": "on"
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "(sum(cnpg_collector_up{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\"}) or vector(0))",
+                    "seriesNameFormat": "up"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "replicas_streaming": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Replicas streaming",
+            "description": "Standbys streaming from the primary (cnpg_pg_replication_streaming_replicas on the primary)."
+          },
+          "plugin": {
+            "kind": "StatChart",
+            "spec": {
+              "calculation": "last-number",
+              "format": {
+                "unit": "decimal"
+              },
+              "colorMode": "background_solid",
+              "thresholds": {
+                "defaultColor": "#f2495c",
+                "steps": [
+                  {
+                    "value": 1,
+                    "color": "#fade2a"
+                  },
+                  {
+                    "value": 2,
+                    "color": "#73bf69"
+                  }
+                ]
+              },
+              "sparkline": {},
+              "legendMode": "on"
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "max(cnpg_pg_replication_streaming_replicas{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\"} and on (pod) (max by (pod) (cnpg_pg_replication_in_recovery{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\"}) == 0)) or vector(0)",
+                    "seriesNameFormat": "streaming"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "repl_lag": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Max replication lag",
+            "description": "Worst replica's replay lag behind the primary (cnpg_pg_replication_lag). Commits wait for one replica (sync quorum), so lag here means the other replica is behind."
+          },
+          "plugin": {
+            "kind": "StatChart",
+            "spec": {
+              "calculation": "last-number",
+              "format": {
+                "unit": "seconds",
+                "decimalPlaces": 1
+              },
+              "colorMode": "background_solid",
+              "thresholds": {
+                "defaultColor": "#73bf69",
+                "steps": [
+                  {
+                    "value": 1,
+                    "color": "#fade2a"
+                  },
+                  {
+                    "value": 10,
+                    "color": "#f2495c"
+                  }
+                ]
+              },
+              "sparkline": {},
+              "legendMode": "on"
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "(max(cnpg_pg_replication_lag{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\"}) or vector(0))",
+                    "seriesNameFormat": "lag"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "failovers": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Primary changes (last 1h)",
+            "description": "Times a replica was promoted to primary in the last hour (failovers and switchovers): counts drops of pg_is_in_recovery from 1 to 0 per instance."
+          },
+          "plugin": {
+            "kind": "StatChart",
+            "spec": {
+              "calculation": "last-number",
+              "format": {
+                "unit": "decimal"
+              },
+              "colorMode": "background_solid",
+              "thresholds": {
+                "defaultColor": "#73bf69",
+                "steps": [
+                  {
+                    "value": 1,
+                    "color": "#fade2a"
+                  }
+                ]
+              },
+              "sparkline": {},
+              "legendMode": "on"
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "sum(resets((max by (pod) (cnpg_pg_replication_in_recovery{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\"}))[1h:5s])) or vector(0)",
+                    "seriesNameFormat": "promotions"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "alerts": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Firing alerts",
+            "description": "Prometheus alerts firing for this namespace (CNPG's alert rules plus kube-prometheus-stack's Kubernetes rules). See Prometheus /alerts for which."
+          },
+          "plugin": {
+            "kind": "StatChart",
+            "spec": {
+              "calculation": "last-number",
+              "format": {
+                "unit": "decimal"
+              },
+              "colorMode": "background_solid",
               "thresholds": {
                 "defaultColor": "#73bf69",
                 "steps": [
@@ -103,7 +410,8 @@
                   }
                 ]
               },
-              "sparkline": {}
+              "sparkline": {},
+              "legendMode": "on"
             }
           },
           "queries": [
@@ -117,112 +425,8 @@
                       "kind": "PrometheusDatasource",
                       "name": "prometheus"
                     },
-                    "query": "sum(kube_pod_container_status_waiting_reason{namespace=\"demo-apps\", reason=\"CrashLoopBackOff\"} == 1) or vector(0)",
-                    "seriesNameFormat": "pods"
-                  }
-                }
-              }
-            }
-          ]
-        }
-      },
-      "oomkills": {
-        "kind": "Panel",
-        "spec": {
-          "display": {
-            "name": "OOMKills (last 5m)",
-            "description": "Restarts attributable to OOM (container had OOMKilled state × number of restarts in window). The naive increase() on the OOMKilled gauge can't handle rapid CrashLoop cycles — this query is robust to that."
-          },
-          "plugin": {
-            "kind": "StatChart",
-            "spec": {
-              "calculation": "last-number",
-              "format": {
-                "unit": "decimal"
-              },
-              "colorMode": "background_solid",
-              "legendMode": "on",
-              "thresholds": {
-                "defaultColor": "#73bf69",
-                "steps": [
-                  {
-                    "value": 1,
-                    "color": "#fade2a"
-                  },
-                  {
-                    "value": 3,
-                    "color": "#f2495c"
-                  }
-                ]
-              },
-              "sparkline": {}
-            }
-          },
-          "queries": [
-            {
-              "kind": "TimeSeriesQuery",
-              "spec": {
-                "plugin": {
-                  "kind": "PrometheusTimeSeriesQuery",
-                  "spec": {
-                    "datasource": {
-                      "kind": "PrometheusDatasource",
-                      "name": "prometheus"
-                    },
-                    "query": "sum(max_over_time(kube_pod_container_status_terminated_reason{namespace=\"demo-apps\", reason=\"OOMKilled\"}[5m]) * on(pod, container) group_left increase(kube_pod_container_status_restarts_total{namespace=\"demo-apps\"}[5m])) or vector(0)",
-                    "seriesNameFormat": "kills"
-                  }
-                }
-              }
-            }
-          ]
-        }
-      },
-      "restarts": {
-        "kind": "Panel",
-        "spec": {
-          "display": {
-            "name": "Restarts (last 5m)",
-            "description": "Total container restarts in demo-apps within the last 5 minutes"
-          },
-          "plugin": {
-            "kind": "StatChart",
-            "spec": {
-              "calculation": "last-number",
-              "format": {
-                "unit": "decimal"
-              },
-              "colorMode": "background_solid",
-              "legendMode": "on",
-              "thresholds": {
-                "defaultColor": "#73bf69",
-                "steps": [
-                  {
-                    "value": 1.5,
-                    "color": "#fade2a"
-                  },
-                  {
-                    "value": 3,
-                    "color": "#f2495c"
-                  }
-                ]
-              },
-              "sparkline": {}
-            }
-          },
-          "queries": [
-            {
-              "kind": "TimeSeriesQuery",
-              "spec": {
-                "plugin": {
-                  "kind": "PrometheusTimeSeriesQuery",
-                  "spec": {
-                    "datasource": {
-                      "kind": "PrometheusDatasource",
-                      "name": "prometheus"
-                    },
-                    "query": "(sum(increase(kube_pod_container_status_restarts_total{namespace=\"demo-apps\"}[5m]))) or on() vector(0)",
-                    "seriesNameFormat": "restarts"
+                    "query": "count(ALERTS{namespace=\"demo-apps\", alertstate=\"firing\"}) or vector(0)",
+                    "seriesNameFormat": "alerts"
                   }
                 }
               }
@@ -235,7 +439,7 @@
         "spec": {
           "display": {
             "name": "Composite Health Score (0-100, lower = worse)",
-            "description": "Aggregate health score, 0-100 (higher = healthier). Read the score AND the hover on which term is firing.\n\nFormula (each term is subtracted independently, so multiple hits stack):\n  100 (baseline)\n  −50 · CrashLoopBackOff on any demo-apps container\n  −20 · memory working-set > 50% of limit (any container)\n  −30 · memory working-set > 80% of limit (any container)\n  −30 · payments-api HTTP 5xx rate > 1% (1m window)\n  −30 · recommend-svc HTTP 5xx rate > 1% (1m window)\n  −50 · any demo-apps pod not Ready (payments-api / recommend-svc / catalog-svc)\n\nColour bands:\n  ≥ 70 = green (healthy)\n  40–69 = yellow (degraded)\n  <  40 = red (critical)\n\nThe whole point of this panel: detect any of the demo's faults\nwithout knowing the root cause. When it turns red, drill down to the\nLTES row below to see which golden signal is affected."
+            "description": "One number for \"is anything wrong?\". Each term is subtracted independently, so problems stack:\n  100 (baseline)\n  −50 · no app pod available\n  −20 · fewer app pods available than desired\n  −30 · app 5xx or unavailability > 1% (1m)\n  −20 · app p95 latency > 500 ms\n  −40 · no Postgres primary (writes impossible)\n  −20 · a Postgres instance is down\n  −20 · replication lag > 10 s\n  −20 · app DB pool > 80% used, or clients waiting in PgBouncer\n  −10 · no Valkey pod ready (catalog reads all go to Postgres)\n  −20 · an app or catalog container was OOMKilled (5m) or is in CrashLoopBackOff\nColours: ≥ 80 green, 50-79 yellow, < 50 red. When it drops, the golden-signal rows below show which signal moved."
           },
           "plugin": {
             "kind": "StatChart",
@@ -246,7 +450,6 @@
                 "decimalPlaces": 0
               },
               "colorMode": "background_solid",
-              "legendMode": "on",
               "thresholds": {
                 "defaultColor": "#f2495c",
                 "steps": [
@@ -260,7 +463,8 @@
                   }
                 ]
               },
-              "sparkline": {}
+              "sparkline": {},
+              "legendMode": "on"
             }
           },
           "queries": [
@@ -274,8 +478,8 @@
                       "kind": "PrometheusDatasource",
                       "name": "prometheus"
                     },
-                    "query": "clamp_min(100 - (((sum(kube_pod_container_status_waiting_reason{namespace=\"demo-apps\", reason=\"CrashLoopBackOff\"} == 1) or vector(0)) > bool 0) * 50) - (((max(sum by(namespace, pod, container) (container_memory_working_set_bytes{namespace=\"demo-apps\", container!=\"\", container!=\"POD\"}) / on(namespace, pod, container) sum by(namespace, pod, container) (kube_pod_container_resource_limits{namespace=\"demo-apps\", resource=\"memory\"})) or vector(0)) > bool 0.5) * 20) - (((max(sum by(namespace, pod, container) (container_memory_working_set_bytes{namespace=\"demo-apps\", container!=\"\", container!=\"POD\"}) / on(namespace, pod, container) sum by(namespace, pod, container) (kube_pod_container_resource_limits{namespace=\"demo-apps\", resource=\"memory\"})) or vector(0)) > bool 0.8) * 30) - (((sum(rate(payments_api_http_requests_total{status=~\"5..\"}[1m])) / clamp_min(sum(rate(payments_api_http_requests_total[1m])), 0.001) or vector(0)) > bool 0.01) * 30) - (((sum(rate(recommend_svc_http_requests_total{status=~\"5..\"}[1m])) / clamp_min(sum(rate(recommend_svc_http_requests_total[1m])), 0.001) or vector(0)) > bool 0.01) * 30) - (((min(kube_pod_status_ready{namespace=\"demo-apps\", pod=~\"(payments-api|recommend-svc|catalog-svc)-.*\", condition=\"true\"}) or vector(1)) < bool 1) * 50), 0)",
-                    "seriesNameFormat": "health"
+                    "query": "clamp_min(100\n - 50 * ((sum(kube_deployment_status_replicas_available{namespace=\"demo-apps\", deployment=\"sports-store\"}) or vector(0)) < bool 1)\n - 20 * ((sum(kube_deployment_status_replicas_available{namespace=\"demo-apps\", deployment=\"sports-store\"}) or vector(0)) < bool on () (sum(kube_deployment_spec_replicas{namespace=\"demo-apps\", deployment=\"sports-store\"}) or vector(0)))\n - 30 * ((((sum(rate(sports_store_http_requests_total{namespace=\"demo-apps\", job=\"sports-store\", route!~\"/metrics|/livez|/healthz\", status=~\"5..\"}[1m])) / clamp_min(sum(rate(sports_store_http_requests_total{namespace=\"demo-apps\", job=\"sports-store\", route!~\"/metrics|/livez|/healthz\"}[1m])), 0.001)) or vector(0)) + clamp_max((1 - (avg(avg_over_time(up{namespace=\"demo-apps\", job=\"sports-store\"}[1m])) or vector(0))) + (avg_over_time((sum(kube_deployment_status_replicas_available{namespace=\"demo-apps\", deployment=\"sports-store\"}) == bool 0)[1m:5s]) or vector(0)), 1)) > bool 0.01)\n - 20 * ((histogram_quantile(0.95, sum by (le) (rate(sports_store_http_request_duration_seconds_bucket{namespace=\"demo-apps\", job=\"sports-store\", route!~\"/metrics|/livez|/healthz\"}[1m]))) or vector(0)) > bool 0.5)\n - 40 * ((count((max by (pod) (cnpg_pg_replication_in_recovery{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\"}) == 0)) or vector(0)) < bool 1)\n - 20 * ((sum(cnpg_collector_up{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\"}) or vector(0)) < bool on () (count(kube_persistentvolumeclaim_info{namespace=\"demo-apps\", persistentvolumeclaim=~\"sports-store-db-[0-9]+\"}) or vector(3)))\n - 20 * ((max(cnpg_pg_replication_lag{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\"}) or vector(0)) > bool 10)\n - 20 * clamp_max(((((sum(sports_store_db_pool_acquired_connections{namespace=\"demo-apps\", job=\"sports-store\"}) / clamp_min(sum(sports_store_db_pool_max_connections{namespace=\"demo-apps\", job=\"sports-store\"}), 1))) or vector(0)) > bool 0.8) + ((sum(cnpg_pgbouncer_pools_cl_waiting{namespace=\"demo-apps\", pod=~\"sports-store-db-pooler-.*\", database=\"app\"}) or vector(0)) > bool 0), 1)\n - 10 * ((sum(kube_deployment_status_replicas_available{namespace=\"demo-apps\", deployment=\"sports-store-valkey\"}) or vector(0)) < bool 1)\n - 20 * clamp_max(((round(sum(increase(kube_pod_container_status_restarts_total{namespace=\"demo-apps\", container=~\"web|catalog\", pod=~\"sports-store-(catalog-)?[a-z0-9]+-[a-z0-9]+\"}[5m]) * on (namespace, pod, container) group_left () (kube_pod_container_status_last_terminated_reason{namespace=\"demo-apps\", container=~\"web|catalog\", pod=~\"sports-store-(catalog-)?[a-z0-9]+-[a-z0-9]+\", reason=\"OOMKilled\"} == 1))) or vector(0)) > bool 0) + ((count(kube_pod_container_status_waiting_reason{namespace=\"demo-apps\", container=~\"web|catalog\", pod=~\"sports-store-(catalog-)?[a-z0-9]+-[a-z0-9]+\", reason=\"CrashLoopBackOff\"} == 1) or vector(0)) > bool 0), 1)\n, 0)",
+                    "seriesNameFormat": "score"
                   }
                 }
               }
@@ -283,12 +487,12 @@
           ]
         }
       },
-      "throughput": {
+      "app_throughput": {
         "kind": "Panel",
         "spec": {
           "display": {
-            "name": "Throughput — req/sec (T)",
-            "description": "Golden signal T: rate of HTTP requests per second, per service. Generated by the loadgen pod. Drops to 0 while the service's scrape target is down."
+            "name": "App throughput — req/s (T)",
+            "description": "Requests per second by status class, excluding probes and Prometheus scrapes. 4xx is normal here (missing pages, failed validation); 5xx is not."
           },
           "plugin": {
             "kind": "TimeSeriesChart",
@@ -313,19 +517,7 @@
                 "lineWidth": 2,
                 "areaOpacity": 0.15,
                 "connectNulls": false
-              },
-              "querySettings": [
-                {
-                  "queryIndex": 0,
-                  "colorMode": "fixed-single",
-                  "colorValue": "#f2495c"
-                },
-                {
-                  "queryIndex": 1,
-                  "colorMode": "fixed-single",
-                  "colorValue": "#5794f2"
-                }
-              ]
+              }
             }
           },
           "queries": [
@@ -339,24 +531,8 @@
                       "kind": "PrometheusDatasource",
                       "name": "prometheus"
                     },
-                    "query": "(sum(rate(payments_api_http_requests_total[1m])) and on() (avg(up{job=\"payments-api\"}) == 1)) or on() vector(0)",
-                    "seriesNameFormat": "payments-api"
-                  }
-                }
-              }
-            },
-            {
-              "kind": "TimeSeriesQuery",
-              "spec": {
-                "plugin": {
-                  "kind": "PrometheusTimeSeriesQuery",
-                  "spec": {
-                    "datasource": {
-                      "kind": "PrometheusDatasource",
-                      "name": "prometheus"
-                    },
-                    "query": "(sum(rate(recommend_svc_http_requests_total[1m])) and on() (avg(up{job=\"recommend-svc\"}) == 1)) or on() vector(0)",
-                    "seriesNameFormat": "recommend-svc"
+                    "query": "sum by (class) (label_replace(rate(sports_store_http_requests_total{namespace=\"demo-apps\", job=\"sports-store\", route!~\"/metrics|/livez|/healthz\"}[1m]), \"class\", \"${1}xx\", \"status\", \"(.)..\"))",
+                    "seriesNameFormat": "{{class}}"
                   }
                 }
               }
@@ -364,12 +540,12 @@
           ]
         }
       },
-      "latency": {
+      "app_latency": {
         "kind": "Panel",
         "spec": {
           "display": {
-            "name": "Latency p95 — ms (L)",
-            "description": "Golden signal L: 95th percentile request latency, per service. Spikes during load saturation and during fault recovery cycles. Drops to 0 while the service's scrape target is down."
+            "name": "App latency — ms (L)",
+            "description": "Request latency percentiles across all routes (excluding probes and scrapes), from the sports_store_http_request_duration_seconds histogram. p50 is green, p95 yellow and p99 red; the Composite Health Score counts p95 above 500 ms as a problem."
           },
           "plugin": {
             "kind": "TimeSeriesChart",
@@ -395,129 +571,21 @@
                 "areaOpacity": 0.15,
                 "connectNulls": false
               },
-              "thresholds": {
-                "defaultColor": "#73bf69",
-                "steps": [
-                  {
-                    "value": 100,
-                    "color": "#fade2a"
-                  },
-                  {
-                    "value": 500,
-                    "color": "#f2495c"
-                  }
-                ]
-              },
               "querySettings": [
                 {
                   "queryIndex": 0,
                   "colorMode": "fixed-single",
-                  "colorValue": "#f2495c"
+                  "colorValue": "#73bf69"
                 },
                 {
                   "queryIndex": 1,
                   "colorMode": "fixed-single",
-                  "colorValue": "#5794f2"
-                }
-              ]
-            }
-          },
-          "queries": [
-            {
-              "kind": "TimeSeriesQuery",
-              "spec": {
-                "plugin": {
-                  "kind": "PrometheusTimeSeriesQuery",
-                  "spec": {
-                    "datasource": {
-                      "kind": "PrometheusDatasource",
-                      "name": "prometheus"
-                    },
-                    "query": "((histogram_quantile(0.95, sum by (le) (rate(payments_api_http_request_duration_seconds_bucket[1m]))) * 1000) and on() (avg(up{job=\"payments-api\"}) == 1)) or on() vector(0)",
-                    "seriesNameFormat": "payments-api"
-                  }
-                }
-              }
-            },
-            {
-              "kind": "TimeSeriesQuery",
-              "spec": {
-                "plugin": {
-                  "kind": "PrometheusTimeSeriesQuery",
-                  "spec": {
-                    "datasource": {
-                      "kind": "PrometheusDatasource",
-                      "name": "prometheus"
-                    },
-                    "query": "((histogram_quantile(0.95, sum by (le) (rate(recommend_svc_http_request_duration_seconds_bucket[1m]))) * 1000) and on() (avg(up{job=\"recommend-svc\"}) == 1)) or on() vector(0)",
-                    "seriesNameFormat": "recommend-svc"
-                  }
-                }
-              }
-            }
-          ]
-        }
-      },
-      "errors": {
-        "kind": "Panel",
-        "spec": {
-          "display": {
-            "name": "Service errors — % (E)",
-            "description": "Golden signal E. Combines two failure modes: (a) HTTP 5xx responses emitted by the app itself, and (b) Prometheus scrape unavailability (`up == 0`) — the only signal that catches OOMKill / CrashLoop / pod-down faults where the server never gets a chance to emit a 5xx because the connection is refused. catalog-svc uses kube_pod_status_ready since it has no /metrics endpoint. 100% means target was unreachable for the entire window."
-          },
-          "plugin": {
-            "kind": "TimeSeriesChart",
-            "spec": {
-              "legend": {
-                "position": "bottom",
-                "mode": "table",
-                "size": "medium",
-                "values": [
-                  "last-number",
-                  "max"
-                ]
-              },
-              "yAxis": {
-                "format": {
-                  "unit": "percent"
-                },
-                "min": 0,
-                "max": 100
-              },
-              "visual": {
-                "display": "line",
-                "lineWidth": 2,
-                "areaOpacity": 0.25,
-                "connectNulls": false
-              },
-              "thresholds": {
-                "defaultColor": "#73bf69",
-                "steps": [
-                  {
-                    "value": 1,
-                    "color": "#fade2a"
-                  },
-                  {
-                    "value": 5,
-                    "color": "#f2495c"
-                  }
-                ]
-              },
-              "querySettings": [
-                {
-                  "queryIndex": 0,
-                  "colorMode": "fixed-single",
-                  "colorValue": "#f2495c"
-                },
-                {
-                  "queryIndex": 1,
-                  "colorMode": "fixed-single",
-                  "colorValue": "#5794f2"
+                  "colorValue": "#fade2a"
                 },
                 {
                   "queryIndex": 2,
                   "colorMode": "fixed-single",
-                  "colorValue": "#73bf69"
+                  "colorValue": "#f2495c"
                 }
               ]
             }
@@ -533,8 +601,8 @@
                       "kind": "PrometheusDatasource",
                       "name": "prometheus"
                     },
-                    "query": "((sum(rate(payments_api_http_requests_total{status=~\"5..\"}[1m])) / clamp_min(sum(rate(payments_api_http_requests_total[1m])), 0.001)) or vector(0)) * 100 + (1 - (avg(avg_over_time(up{job=\"payments-api\"}[1m])) or vector(1))) * 100",
-                    "seriesNameFormat": "payments-api"
+                    "query": "histogram_quantile(0.50, sum by (le) (rate(sports_store_http_request_duration_seconds_bucket{namespace=\"demo-apps\", job=\"sports-store\", route!~\"/metrics|/livez|/healthz\"}[1m]))) * 1000",
+                    "seriesNameFormat": "p50"
                   }
                 }
               }
@@ -549,8 +617,8 @@
                       "kind": "PrometheusDatasource",
                       "name": "prometheus"
                     },
-                    "query": "((sum(rate(recommend_svc_http_requests_total{status=~\"5..\"}[1m])) / clamp_min(sum(rate(recommend_svc_http_requests_total[1m])), 0.001)) or vector(0)) * 100 + (1 - (avg(avg_over_time(up{job=\"recommend-svc\"}[1m])) or vector(1))) * 100",
-                    "seriesNameFormat": "recommend-svc"
+                    "query": "histogram_quantile(0.95, sum by (le) (rate(sports_store_http_request_duration_seconds_bucket{namespace=\"demo-apps\", job=\"sports-store\", route!~\"/metrics|/livez|/healthz\"}[1m]))) * 1000",
+                    "seriesNameFormat": "p95"
                   }
                 }
               }
@@ -565,8 +633,8 @@
                       "kind": "PrometheusDatasource",
                       "name": "prometheus"
                     },
-                    "query": "(1 - (avg(avg_over_time(kube_pod_status_ready{namespace=\"demo-apps\", pod=~\"catalog-svc-.*\", condition=\"true\"}[1m])) or vector(1))) * 100",
-                    "seriesNameFormat": "catalog-svc"
+                    "query": "histogram_quantile(0.99, sum by (le) (rate(sports_store_http_request_duration_seconds_bucket{namespace=\"demo-apps\", job=\"sports-store\", route!~\"/metrics|/livez|/healthz\"}[1m]))) * 1000",
+                    "seriesNameFormat": "p99"
                   }
                 }
               }
@@ -574,12 +642,12 @@
           ]
         }
       },
-      "saturation": {
+      "app_errors": {
         "kind": "Panel",
         "spec": {
           "display": {
-            "name": "Saturation — memory % of limit (S)",
-            "description": "Golden signal S: each container's memory working set as % of its memory limit (top 6, running pods only). Memory only: it is the resource every demo fault exhausts. A container OOMKilled in the last minute shows as 100%: memory is sampled about every 15 s, so the sample at the moment of the kill is usually missed. The red dashed line is the 100% limit; it is always drawn, so the y-axis always reaches 100%."
+            "name": "App errors — % (E)",
+            "description": "Server errors: 5xx share of requests, plus the share of the last minute the app was unavailable: scrape targets down, or no app pod Ready so the Service had no endpoints (a pod that is down or out of rotation never counts its own 5xx). Client errors (4xx) shown separately; they are expected."
           },
           "plugin": {
             "kind": "TimeSeriesChart",
@@ -602,25 +670,103 @@
               "visual": {
                 "display": "line",
                 "lineWidth": 2,
-                "areaOpacity": 0.2,
+                "areaOpacity": 0.15,
                 "connectNulls": false
-              },
-              "thresholds": {
-                "defaultColor": "#73bf69",
-                "steps": [
-                  {
-                    "value": 50,
-                    "color": "#fade2a"
-                  },
-                  {
-                    "value": 80,
-                    "color": "#f2495c"
-                  }
-                ]
               },
               "querySettings": [
                 {
+                  "queryIndex": 0,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#f2495c"
+                },
+                {
                   "queryIndex": 1,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#8e8e8e"
+                }
+              ]
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "clamp_max(((sum(rate(sports_store_http_requests_total{namespace=\"demo-apps\", job=\"sports-store\", route!~\"/metrics|/livez|/healthz\", status=~\"5..\"}[1m])) / clamp_min(sum(rate(sports_store_http_requests_total{namespace=\"demo-apps\", job=\"sports-store\", route!~\"/metrics|/livez|/healthz\"}[1m])), 0.001)) or vector(0)) + clamp_max((1 - (avg(avg_over_time(up{namespace=\"demo-apps\", job=\"sports-store\"}[1m])) or vector(0))) + (avg_over_time((sum(kube_deployment_status_replicas_available{namespace=\"demo-apps\", deployment=\"sports-store\"}) == bool 0)[1m:5s]) or vector(0)), 1), 1) * 100",
+                    "seriesNameFormat": "5xx + unavailable"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "((sum(rate(sports_store_http_requests_total{namespace=\"demo-apps\", job=\"sports-store\", route!~\"/metrics|/livez|/healthz\", status=~\"4..\"}[1m])) / clamp_min(sum(rate(sports_store_http_requests_total{namespace=\"demo-apps\", job=\"sports-store\", route!~\"/metrics|/livez|/healthz\"}[1m])), 0.001)) or vector(0)) * 100",
+                    "seriesNameFormat": "4xx"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "app_saturation": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "App saturation — % (S)",
+            "description": "How full the app's constrained resources are: connections checked out of the app's pgx pool (% of pool size), and each pod's memory working set as % of its limit (worst pod). Red dashed line = 100%."
+          },
+          "plugin": {
+            "kind": "TimeSeriesChart",
+            "spec": {
+              "legend": {
+                "position": "bottom",
+                "mode": "table",
+                "size": "medium",
+                "values": [
+                  "last-number",
+                  "max"
+                ]
+              },
+              "yAxis": {
+                "format": {
+                  "unit": "percent"
+                },
+                "min": 0
+              },
+              "visual": {
+                "display": "line",
+                "lineWidth": 2,
+                "areaOpacity": 0.1,
+                "connectNulls": false
+              },
+              "querySettings": [
+                {
+                  "queryIndex": 0,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#5794f2"
+                },
+                {
+                  "queryIndex": 1,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#b877d9"
+                },
+                {
+                  "queryIndex": 2,
                   "colorMode": "fixed-single",
                   "colorValue": "#f2495c",
                   "lineStyle": "dashed",
@@ -640,8 +786,24 @@
                       "kind": "PrometheusDatasource",
                       "name": "prometheus"
                     },
-                    "query": "topk(6, (max by (namespace, pod, container) (  container_memory_working_set_bytes{namespace=\"demo-apps\", pod=~\"(payments-api|recommend-svc|catalog-svc)-.*\", container!=\"\", container!=\"POD\"}   / on(namespace, pod, container) group_left   kube_pod_container_resource_limits{namespace=\"demo-apps\", resource=\"memory\"}   * 100  or 100 * (kube_pod_container_status_last_terminated_reason{namespace=\"demo-apps\", pod=~\"(payments-api|recommend-svc|catalog-svc)-.*\", reason=\"OOMKilled\"} == 1)   and on(namespace, pod, container) (increase(kube_pod_container_status_restarts_total{namespace=\"demo-apps\"}[1m]) > 0)) and on (namespace, pod) (kube_pod_status_phase{namespace=\"demo-apps\", phase=\"Running\"} == 1)))",
-                    "seriesNameFormat": "{{container}} @ {{pod}}"
+                    "query": "(sum(sports_store_db_pool_acquired_connections{namespace=\"demo-apps\", job=\"sports-store\"}) / clamp_min(sum(sports_store_db_pool_max_connections{namespace=\"demo-apps\", job=\"sports-store\"}), 1)) * 100",
+                    "seriesNameFormat": "db pool"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "max(sum by (pod) (container_memory_working_set_bytes{namespace=\"demo-apps\", container=\"web\", pod=~\"sports-store-[a-z0-9]+-[a-z0-9]+\"}) / on (pod) sum by (pod) (kube_pod_container_resource_limits{namespace=\"demo-apps\", container=\"web\", resource=\"memory\"})) * 100",
+                    "seriesNameFormat": "memory"
                   }
                 }
               }
@@ -665,36 +827,49 @@
           ]
         }
       },
-      "restart_rate": {
+      "db_throughput": {
         "kind": "Panel",
         "spec": {
           "display": {
-            "name": "Restart rate per pod (1m window)",
-            "description": "rate(restarts/sec). Goes high during CrashLoopBackOff cycles, returns to 0 when stable. The cleanest live signal of an ongoing fault."
+            "name": "Postgres throughput — ops/s (T)",
+            "description": "Queries/s the app sends through PgBouncer, and transactions/s committed on the current primary (includes CNPG's own monitoring queries)."
           },
           "plugin": {
             "kind": "TimeSeriesChart",
             "spec": {
               "legend": {
-                "position": "right",
+                "position": "bottom",
                 "mode": "table",
                 "size": "medium",
                 "values": [
                   "last-number",
-                  "max"
+                  "mean"
                 ]
               },
               "yAxis": {
                 "format": {
-                  "unit": "ops/sec"
-                }
+                  "unit": "decimal"
+                },
+                "min": 0
               },
               "visual": {
                 "display": "line",
                 "lineWidth": 2,
-                "areaOpacity": 0.25,
-                "connectNulls": true
-              }
+                "areaOpacity": 0.15,
+                "connectNulls": false
+              },
+              "querySettings": [
+                {
+                  "queryIndex": 0,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#5794f2"
+                },
+                {
+                  "queryIndex": 1,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#73bf69"
+                }
+              ]
             }
           },
           "queries": [
@@ -708,8 +883,24 @@
                       "kind": "PrometheusDatasource",
                       "name": "prometheus"
                     },
-                    "query": "topk(6, (sum by (namespace, pod, container) (rate(kube_pod_container_status_restarts_total{namespace=\"demo-apps\"}[1m])) and on (namespace, pod) (kube_pod_status_phase{namespace=\"demo-apps\", phase=\"Running\"} == 1))) or on() vector(0)",
-                    "seriesNameFormat": "{{container}} @ {{pod}}"
+                    "query": "sum(rate(cnpg_pgbouncer_stats_total_query_count{namespace=\"demo-apps\", pod=~\"sports-store-db-pooler-.*\", database=\"app\"}[1m])) or vector(0)",
+                    "seriesNameFormat": "queries via pooler"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "sum(rate(cnpg_pg_stat_database_xact_commit{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\", datname=\"app\"}[1m]) and on (pod) (max by (pod) (cnpg_pg_replication_in_recovery{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\"}) == 0))",
+                    "seriesNameFormat": "commits on primary"
                   }
                 }
               }
@@ -717,29 +908,575 @@
           ]
         }
       },
-      "restart_events": {
+      "db_latency": {
         "kind": "Panel",
         "spec": {
           "display": {
-            "name": "Container restart events / min",
-            "description": "increase(restart_total)[1m] per pod, rendered as bars. Each bar is a new container restart in that minute. In this demo the OOMKill victim restarts only when OOMed, so this also functions as an OOMKill rate panel — but it's robust to kube-state-metrics' sparse emission of the OOMKilled gauge during long backoff. Drops to 0 once the pod stabilizes."
+            "name": "Postgres latency — ms (L)",
+            "description": "Average time per query on the database server, and average time a client waited in PgBouncer for a server connection, both measured by PgBouncer for the app database. Wait time climbs during a failover and when the pool is exhausted."
           },
           "plugin": {
             "kind": "TimeSeriesChart",
             "spec": {
               "legend": {
-                "position": "right",
-                "mode": "list"
+                "position": "bottom",
+                "mode": "table",
+                "size": "medium",
+                "values": [
+                  "last-number",
+                  "max"
+                ]
+              },
+              "yAxis": {
+                "format": {
+                  "unit": "milliseconds"
+                },
+                "min": 0
+              },
+              "visual": {
+                "display": "line",
+                "lineWidth": 2,
+                "areaOpacity": 0.15,
+                "connectNulls": false
+              },
+              "querySettings": [
+                {
+                  "queryIndex": 0,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#5794f2"
+                },
+                {
+                  "queryIndex": 1,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#ff9830"
+                }
+              ]
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "(sum(rate(cnpg_pgbouncer_stats_total_query_time{namespace=\"demo-apps\", pod=~\"sports-store-db-pooler-.*\", database=\"app\"}[1m])) / clamp_min(sum(rate(cnpg_pgbouncer_stats_total_query_count{namespace=\"demo-apps\", pod=~\"sports-store-db-pooler-.*\", database=\"app\"}[1m])), 0.001)) / 1000",
+                    "seriesNameFormat": "query"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "(sum(rate(cnpg_pgbouncer_stats_total_wait_time{namespace=\"demo-apps\", pod=~\"sports-store-db-pooler-.*\", database=\"app\"}[1m])) / clamp_min(sum(rate(cnpg_pgbouncer_stats_total_query_count{namespace=\"demo-apps\", pod=~\"sports-store-db-pooler-.*\", database=\"app\"}[1m])), 0.001)) / 1000",
+                    "seriesNameFormat": "wait for connection"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "db_errors": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Postgres errors — % (E)",
+            "description": "No primary = writes impossible (100% while no instance reports pg_is_in_recovery = false). Instances down = share of the cluster's instances not reporting Postgres up. Rollbacks = share of transactions rolled back on the primary."
+          },
+          "plugin": {
+            "kind": "TimeSeriesChart",
+            "spec": {
+              "legend": {
+                "position": "bottom",
+                "mode": "table",
+                "size": "medium",
+                "values": [
+                  "last-number",
+                  "max"
+                ]
+              },
+              "yAxis": {
+                "format": {
+                  "unit": "percent"
+                },
+                "min": 0
+              },
+              "visual": {
+                "display": "line",
+                "lineWidth": 2,
+                "areaOpacity": 0.15,
+                "connectNulls": false
+              },
+              "querySettings": [
+                {
+                  "queryIndex": 0,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#f2495c"
+                },
+                {
+                  "queryIndex": 1,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#ff9830"
+                },
+                {
+                  "queryIndex": 2,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#8e8e8e"
+                }
+              ]
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "(1 - clamp_max(count((max by (pod) (cnpg_pg_replication_in_recovery{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\"}) == 0)) or vector(0), 1)) * 100",
+                    "seriesNameFormat": "no primary"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "clamp_min(1 - (sum(cnpg_collector_up{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\"}) or vector(0)) / on () (count(kube_persistentvolumeclaim_info{namespace=\"demo-apps\", persistentvolumeclaim=~\"sports-store-db-[0-9]+\"}) or vector(3)), 0) * 100",
+                    "seriesNameFormat": "instances down"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "(sum(rate(cnpg_pg_stat_database_xact_rollback{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\", datname=\"app\"}[1m]) and on (pod) (max by (pod) (cnpg_pg_replication_in_recovery{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\"}) == 0)) / clamp_min(sum((rate(cnpg_pg_stat_database_xact_commit{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\", datname=\"app\"}[1m]) + rate(cnpg_pg_stat_database_xact_rollback{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\", datname=\"app\"}[1m])) and on (pod) (max by (pod) (cnpg_pg_replication_in_recovery{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\"}) == 0)), 0.001) * 100) or vector(0)",
+                    "seriesNameFormat": "rollbacks"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "db_saturation": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Postgres saturation — % (S)",
+            "description": "Connections in use on the primary as % of max_connections, and the worst Postgres container's memory working set as % of its limit. Red dashed line = 100%."
+          },
+          "plugin": {
+            "kind": "TimeSeriesChart",
+            "spec": {
+              "legend": {
+                "position": "bottom",
+                "mode": "table",
+                "size": "medium",
+                "values": [
+                  "last-number",
+                  "max"
+                ]
+              },
+              "yAxis": {
+                "format": {
+                  "unit": "percent"
+                },
+                "min": 0
+              },
+              "visual": {
+                "display": "line",
+                "lineWidth": 2,
+                "areaOpacity": 0.1,
+                "connectNulls": false
+              },
+              "querySettings": [
+                {
+                  "queryIndex": 0,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#5794f2"
+                },
+                {
+                  "queryIndex": 1,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#b877d9"
+                },
+                {
+                  "queryIndex": 2,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#f2495c",
+                  "lineStyle": "dashed",
+                  "areaOpacity": 0
+                }
+              ]
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "max((sum by (pod) (cnpg_backends_total{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\"}) and on (pod) (max by (pod) (cnpg_pg_replication_in_recovery{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\"}) == 0)) / on (pod) max by (pod) (cnpg_pg_settings_setting{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\", name=\"max_connections\"})) * 100",
+                    "seriesNameFormat": "connections"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "max(sum by (pod) (container_memory_working_set_bytes{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\", container=\"postgres\"}) / on (pod) sum by (pod) (kube_pod_container_resource_limits{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\", container=\"postgres\", resource=\"memory\"})) * 100",
+                    "seriesNameFormat": "memory"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "vector(100)",
+                    "seriesNameFormat": "limit"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "cat_hit_ratio": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Cache hit ratio (1m)",
+            "description": "Share of catalog reads served from Valkey. Near 100% when the cache is healthy (about one Postgres read per TTL, since both catalog pods share Valkey); 0% when Valkey is down."
+          },
+          "plugin": {
+            "kind": "StatChart",
+            "spec": {
+              "calculation": "last-number",
+              "format": {
+                "unit": "percent",
+                "decimalPlaces": 0
+              },
+              "colorMode": "background_solid",
+              "thresholds": {
+                "defaultColor": "#f2495c",
+                "steps": [
+                  {
+                    "value": 50,
+                    "color": "#fade2a"
+                  },
+                  {
+                    "value": 90,
+                    "color": "#73bf69"
+                  }
+                ]
+              },
+              "sparkline": {},
+              "legendMode": "on"
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "((sum(rate(sports_store_catalog_cache_lookups_total{namespace=\"demo-apps\", job=\"sports-store-catalog\", result=\"hit\"}[1m])) / clamp_min(sum(rate(sports_store_catalog_cache_lookups_total{namespace=\"demo-apps\", job=\"sports-store-catalog\"}[1m])), 0.001)) or vector(0)) * 100",
+                    "seriesNameFormat": "hit ratio"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "cat_delay": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Catalog read delay",
+            "description": "Artificial delay added to every Postgres catalog read (demo_settings.catalog_read_delay_ms), as last seen by the catalog service. Set by scenarios/cache-outage.sh."
+          },
+          "plugin": {
+            "kind": "StatChart",
+            "spec": {
+              "calculation": "last-number",
+              "format": {
+                "unit": "milliseconds",
+                "decimalPlaces": 0
+              },
+              "colorMode": "background_solid",
+              "thresholds": {
+                "defaultColor": "#73bf69",
+                "steps": [
+                  {
+                    "value": 1,
+                    "color": "#fade2a"
+                  }
+                ]
+              },
+              "sparkline": {},
+              "legendMode": "on"
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "max(sports_store_catalog_read_delay_seconds{namespace=\"demo-apps\", job=\"sports-store-catalog\"}) * 1000 or vector(0)",
+                    "seriesNameFormat": "delay"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "cat_db_reads": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Postgres catalog reads/s",
+            "description": "How often the catalog service reads Postgres. With the cache, about one read per TTL (the pods share Valkey); without it, one per request (concurrent misses in a pod share one read)."
+          },
+          "plugin": {
+            "kind": "StatChart",
+            "spec": {
+              "calculation": "last-number",
+              "format": {
+                "unit": "decimal",
+                "decimalPlaces": 2
+              },
+              "colorMode": "background_solid",
+              "thresholds": {
+                "defaultColor": "#73bf69",
+                "steps": [
+                  {
+                    "value": 2,
+                    "color": "#fade2a"
+                  }
+                ]
+              },
+              "sparkline": {},
+              "legendMode": "on"
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "sum(rate(sports_store_catalog_db_reads_total{namespace=\"demo-apps\", job=\"sports-store-catalog\"}[1m])) or vector(0)",
+                    "seriesNameFormat": "reads/s"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "cat_latency": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Catalog latency — ms (L)",
+            "description": "Catalog service /products latency (p50, p95), and p95 time of its Postgres reads, including any artificial delay. With a warm cache /products is ~1 ms; without it, every request waits for Postgres."
+          },
+          "plugin": {
+            "kind": "TimeSeriesChart",
+            "spec": {
+              "legend": {
+                "position": "bottom",
+                "mode": "table",
+                "size": "medium",
+                "values": [
+                  "last-number",
+                  "max"
+                ]
+              },
+              "yAxis": {
+                "format": {
+                  "unit": "milliseconds"
+                },
+                "min": 0
+              },
+              "visual": {
+                "display": "line",
+                "lineWidth": 2,
+                "areaOpacity": 0.15,
+                "connectNulls": false
+              },
+              "querySettings": [
+                {
+                  "queryIndex": 0,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#73bf69"
+                },
+                {
+                  "queryIndex": 1,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#fade2a"
+                },
+                {
+                  "queryIndex": 2,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#5794f2"
+                }
+              ]
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "histogram_quantile(0.50, sum by (le) (rate(sports_store_catalog_http_request_duration_seconds_bucket{namespace=\"demo-apps\", job=\"sports-store-catalog\", route=\"/products\"}[1m]))) * 1000",
+                    "seriesNameFormat": "/products p50"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "histogram_quantile(0.95, sum by (le) (rate(sports_store_catalog_http_request_duration_seconds_bucket{namespace=\"demo-apps\", job=\"sports-store-catalog\", route=\"/products\"}[1m]))) * 1000",
+                    "seriesNameFormat": "/products p95"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "histogram_quantile(0.95, sum by (le) (rate(sports_store_catalog_db_read_duration_seconds_bucket{namespace=\"demo-apps\", job=\"sports-store-catalog\"}[1m]))) * 1000",
+                    "seriesNameFormat": "Postgres read p95"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "cat_throughput": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Catalog reads by source — /s (T)",
+            "description": "Catalog reads per second by how they were served: hit (Valkey), miss (Valkey checked, then Postgres), error (Valkey unreachable, Postgres). Plus reads that actually went to Postgres."
+          },
+          "plugin": {
+            "kind": "TimeSeriesChart",
+            "spec": {
+              "legend": {
+                "position": "bottom",
+                "mode": "table",
+                "size": "medium",
+                "values": [
+                  "last-number",
+                  "mean"
+                ]
               },
               "yAxis": {
                 "format": {
                   "unit": "decimal"
-                }
+                },
+                "min": 0
               },
               "visual": {
-                "display": "bar",
-                "lineWidth": 1,
-                "areaOpacity": 0.7,
+                "display": "line",
+                "lineWidth": 2,
+                "areaOpacity": 0.15,
                 "connectNulls": false
               }
             }
@@ -755,8 +1492,24 @@
                       "kind": "PrometheusDatasource",
                       "name": "prometheus"
                     },
-                    "query": "topk(6, (sum by (namespace, pod, container) (increase(kube_pod_container_status_restarts_total{namespace=\"demo-apps\"}[1m])) and on (namespace, pod) (kube_pod_status_phase{namespace=\"demo-apps\", phase=\"Running\"} == 1))) or on() vector(0)",
-                    "seriesNameFormat": "{{container}} @ {{pod}}"
+                    "query": "sum by (result) (rate(sports_store_catalog_cache_lookups_total{namespace=\"demo-apps\", job=\"sports-store-catalog\", result=~\"hit|miss|error\"}[1m]))",
+                    "seriesNameFormat": "{{result}}"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "sum(rate(sports_store_catalog_db_reads_total{namespace=\"demo-apps\", job=\"sports-store-catalog\"}[1m]))",
+                    "seriesNameFormat": "Postgres reads"
                   }
                 }
               }
@@ -764,12 +1517,494 @@
           ]
         }
       },
-      "restarts_over_time": {
+      "cat_errors": {
         "kind": "Panel",
         "spec": {
           "display": {
-            "name": "Container restarts over time",
-            "description": "Restart count per pod. Climbing here means CrashLoopBackOff — the signal K8sGPT's Pod analyzer flags."
+            "name": "Catalog errors — % (E)",
+            "description": "Catalog /products requests that failed (5xx), and the share of catalog reads where Valkey was unreachable (served from Postgres instead: degraded, not failed)."
+          },
+          "plugin": {
+            "kind": "TimeSeriesChart",
+            "spec": {
+              "legend": {
+                "position": "bottom",
+                "mode": "table",
+                "size": "medium",
+                "values": [
+                  "last-number",
+                  "max"
+                ]
+              },
+              "yAxis": {
+                "format": {
+                  "unit": "percent"
+                },
+                "min": 0
+              },
+              "visual": {
+                "display": "line",
+                "lineWidth": 2,
+                "areaOpacity": 0.15,
+                "connectNulls": false
+              },
+              "querySettings": [
+                {
+                  "queryIndex": 0,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#f2495c"
+                },
+                {
+                  "queryIndex": 1,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#ff9830"
+                }
+              ]
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "((sum(rate(sports_store_catalog_http_requests_total{namespace=\"demo-apps\", job=\"sports-store-catalog\", route=\"/products\", status=~\"5..\"}[1m])) / clamp_min(sum(rate(sports_store_catalog_http_requests_total{namespace=\"demo-apps\", job=\"sports-store-catalog\", route=\"/products\"}[1m])), 0.001)) or vector(0)) * 100",
+                    "seriesNameFormat": "5xx"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "((sum(rate(sports_store_catalog_cache_lookups_total{namespace=\"demo-apps\", job=\"sports-store-catalog\", result=\"error\"}[1m])) / clamp_min(sum(rate(sports_store_catalog_cache_lookups_total{namespace=\"demo-apps\", job=\"sports-store-catalog\"}[1m])), 0.001)) or vector(0)) * 100",
+                    "seriesNameFormat": "cache unreachable"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "cat_saturation": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Catalog saturation — % (S)",
+            "description": "Catalog service Postgres connections in use as % of its cap (DB_MAX_CONNS per pod), and Valkey memory used as % of maxmemory. Red dashed line = 100%."
+          },
+          "plugin": {
+            "kind": "TimeSeriesChart",
+            "spec": {
+              "legend": {
+                "position": "bottom",
+                "mode": "table",
+                "size": "medium",
+                "values": [
+                  "last-number",
+                  "max"
+                ]
+              },
+              "yAxis": {
+                "format": {
+                  "unit": "percent"
+                },
+                "min": 0
+              },
+              "visual": {
+                "display": "line",
+                "lineWidth": 2,
+                "areaOpacity": 0.1,
+                "connectNulls": false
+              },
+              "querySettings": [
+                {
+                  "queryIndex": 0,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#5794f2"
+                },
+                {
+                  "queryIndex": 1,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#b877d9"
+                },
+                {
+                  "queryIndex": 2,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#f2495c",
+                  "lineStyle": "dashed",
+                  "areaOpacity": 0
+                }
+              ]
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "(sum(sports_store_catalog_db_pool_acquired_conns{namespace=\"demo-apps\", job=\"sports-store-catalog\"}) / clamp_min(sum(sports_store_catalog_db_pool_max_conns{namespace=\"demo-apps\", job=\"sports-store-catalog\"}), 1)) * 100",
+                    "seriesNameFormat": "catalog DB conns"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "(sum(redis_memory_used_bytes{namespace=\"demo-apps\", job=~\"sports-store-valkey.*\"}) / clamp_min(sum(redis_memory_max_bytes{namespace=\"demo-apps\", job=~\"sports-store-valkey.*\"}), 1)) * 100",
+                    "seriesNameFormat": "Valkey memory"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "vector(100)",
+                    "seriesNameFormat": "limit"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "oomkills": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "OOMKills (last 15m)",
+            "description": "App and catalog container restarts in the last 15 minutes whose last termination reason was OOMKilled (kube-state-metrics): the container went over its memory limit and the kernel killed it."
+          },
+          "plugin": {
+            "kind": "StatChart",
+            "spec": {
+              "calculation": "last-number",
+              "format": {
+                "unit": "decimal",
+                "decimalPlaces": 0
+              },
+              "colorMode": "background_solid",
+              "thresholds": {
+                "defaultColor": "#73bf69",
+                "steps": [
+                  {
+                    "value": 1,
+                    "color": "#f2495c"
+                  }
+                ]
+              },
+              "sparkline": {},
+              "legendMode": "on"
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "(round(sum(increase(kube_pod_container_status_restarts_total{namespace=\"demo-apps\", container=~\"web|catalog\", pod=~\"sports-store-(catalog-)?[a-z0-9]+-[a-z0-9]+\"}[15m]) * on (namespace, pod, container) group_left () (kube_pod_container_status_last_terminated_reason{namespace=\"demo-apps\", container=~\"web|catalog\", pod=~\"sports-store-(catalog-)?[a-z0-9]+-[a-z0-9]+\", reason=\"OOMKilled\"} == 1))) or vector(0))",
+                    "seriesNameFormat": "OOMKills"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "crashloop": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Pods crash-looping",
+            "description": "App and catalog containers waiting in CrashLoopBackOff: they keep failing, so the kubelet waits longer before each restart (up to 5 minutes)."
+          },
+          "plugin": {
+            "kind": "StatChart",
+            "spec": {
+              "calculation": "last-number",
+              "format": {
+                "unit": "decimal",
+                "decimalPlaces": 0
+              },
+              "colorMode": "background_solid",
+              "thresholds": {
+                "defaultColor": "#73bf69",
+                "steps": [
+                  {
+                    "value": 1,
+                    "color": "#f2495c"
+                  }
+                ]
+              },
+              "sparkline": {},
+              "legendMode": "on"
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "(count(kube_pod_container_status_waiting_reason{namespace=\"demo-apps\", container=~\"web|catalog\", pod=~\"sports-store-(catalog-)?[a-z0-9]+-[a-z0-9]+\", reason=\"CrashLoopBackOff\"} == 1) or vector(0))",
+                    "seriesNameFormat": "pods"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "app_memory": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Memory per pod — % of limit (S)",
+            "description": "Memory working set of each app and catalog container (cAdvisor) as a share of its container memory limit (app 256Mi, catalog 128Mi). The kernel OOMKills a container that goes over 100% (red dashed line); its line then drops and climbs again after the restart. A slow leak shows as a steady climb: SportsStoreMemoryGrowing fires when the trend reaches the limit within 10 minutes, SportsStoreMemoryNearLimit at 80%."
+          },
+          "plugin": {
+            "kind": "TimeSeriesChart",
+            "spec": {
+              "legend": {
+                "position": "right",
+                "mode": "table",
+                "size": "medium",
+                "values": [
+                  "last-number",
+                  "max"
+                ]
+              },
+              "yAxis": {
+                "format": {
+                  "unit": "percent"
+                },
+                "min": 0
+              },
+              "visual": {
+                "display": "line",
+                "lineWidth": 2,
+                "areaOpacity": 0.1,
+                "connectNulls": false
+              },
+              "querySettings": [
+                {
+                  "queryIndex": 1,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#f2495c",
+                  "lineStyle": "dashed",
+                  "areaOpacity": 0
+                }
+              ]
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "max by (pod) (container_memory_working_set_bytes{namespace=\"demo-apps\", container=~\"web|catalog\", pod=~\"sports-store-(catalog-)?[a-z0-9]+-[a-z0-9]+\"}) / on (pod) max by (pod) (kube_pod_container_resource_limits{namespace=\"demo-apps\", container=~\"web|catalog\", pod=~\"sports-store-(catalog-)?[a-z0-9]+-[a-z0-9]+\", resource=\"memory\"}) * 100",
+                    "seriesNameFormat": "{{pod}}"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "vector(100)",
+                    "seriesNameFormat": "limit"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "app_restarts": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Container restarts — per minute",
+            "description": "Restarts of each app and catalog container over the last minute (kube-state-metrics). During a memory leak scenario each pod restarts about once per OOM cycle, then less often as the CrashLoopBackOff back-off grows."
+          },
+          "plugin": {
+            "kind": "TimeSeriesChart",
+            "spec": {
+              "legend": {
+                "position": "right",
+                "mode": "table",
+                "size": "medium",
+                "values": [
+                  "last-number",
+                  "max"
+                ]
+              },
+              "yAxis": {
+                "format": {
+                  "unit": "decimal"
+                },
+                "min": 0
+              },
+              "visual": {
+                "display": "line",
+                "lineWidth": 2,
+                "areaOpacity": 0.1,
+                "connectNulls": false
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "sum by (pod) (increase(kube_pod_container_status_restarts_total{namespace=\"demo-apps\", container=~\"web|catalog\", pod=~\"sports-store-(catalog-)?[a-z0-9]+-[a-z0-9]+\"}[1m]))",
+                    "seriesNameFormat": "{{pod}}"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "roles": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Instance roles",
+            "description": "Current role of each Postgres instance, from pg_is_in_recovery. An instance missing from the table is down."
+          },
+          "plugin": {
+            "kind": "Table",
+            "spec": {
+              "density": "compact",
+              "defaultColumnHidden": true,
+              "columnSettings": [
+                {
+                  "name": "pod",
+                  "header": "Instance",
+                  "align": "left"
+                },
+                {
+                  "name": "value",
+                  "header": "Role",
+                  "align": "left",
+                  "cellSettings": [
+                    {
+                      "condition": {
+                        "kind": "Value",
+                        "spec": {
+                          "value": "0"
+                        }
+                      },
+                      "text": "★ primary",
+                      "textColor": "#73bf69"
+                    },
+                    {
+                      "condition": {
+                        "kind": "Value",
+                        "spec": {
+                          "value": "1"
+                        }
+                      },
+                      "text": "replica",
+                      "textColor": "#5794f2"
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "max by (pod) (cnpg_pg_replication_in_recovery{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\"})",
+                    "instant": true
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "primary_timeline": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Primary instance over time",
+            "description": "1 while an instance is primary. A failover shows as one line dropping and another rising; the gap between them is the time with no primary."
           },
           "plugin": {
             "kind": "TimeSeriesChart",
@@ -785,7 +2020,62 @@
               "yAxis": {
                 "format": {
                   "unit": "decimal"
+                },
+                "min": 0,
+                "max": 1
+              },
+              "visual": {
+                "display": "line",
+                "lineWidth": 2,
+                "areaOpacity": 0.3,
+                "connectNulls": false
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "max by (pod) (1 - cnpg_pg_replication_in_recovery{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\"})",
+                    "seriesNameFormat": "{{pod}}"
+                  }
                 }
+              }
+            }
+          ]
+        }
+      },
+      "lag": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Replication lag per instance — s",
+            "description": "How far each replica's replayed WAL is behind the primary (0 on the primary)."
+          },
+          "plugin": {
+            "kind": "TimeSeriesChart",
+            "spec": {
+              "legend": {
+                "position": "right",
+                "mode": "table",
+                "size": "medium",
+                "values": [
+                  "last-number",
+                  "max"
+                ]
+              },
+              "yAxis": {
+                "format": {
+                  "unit": "seconds"
+                },
+                "min": 0
               },
               "visual": {
                 "display": "line",
@@ -806,8 +2096,8 @@
                       "kind": "PrometheusDatasource",
                       "name": "prometheus"
                     },
-                    "query": "topk(6, (sum by (namespace, pod, container) (kube_pod_container_status_restarts_total{namespace=\"demo-apps\"}) and on (namespace, pod) (kube_pod_status_phase{namespace=\"demo-apps\", phase=\"Running\"} == 1))) or on() vector(0)",
-                    "seriesNameFormat": "{{container}} @ {{pod}}"
+                    "query": "max by (pod) (cnpg_pg_replication_lag{namespace=\"demo-apps\", pod=~\"sports-store-db-[0-9]+\"})",
+                    "seriesNameFormat": "{{pod}}"
                   }
                 }
               }
@@ -815,56 +2105,12 @@
           ]
         }
       },
-      "detections": {
+      "pooler": {
         "kind": "Panel",
         "spec": {
           "display": {
-            "name": "K8sGPT detection events (per minute)",
-            "description": "Each bar marks WHEN K8sGPT created a new Result (and, with Slack on, posted it) — bar height = number of new Result CRDs that landed in that 1-minute window. Flat-zero baseline means no recent detections; vertical spikes are the exact moments the agent fired. More telling than a cumulative count: when you trigger OOMKill at T+10s and a bar appears at ~T+30s, you see the agent reacting in real time. Sourced from delta(k8sgpt_number_of_results[1m]), clamped to 0 to suppress the dips when Result CRDs are garbage-collected."
-          },
-          "plugin": {
-            "kind": "TimeSeriesChart",
-            "spec": {
-              "yAxis": {
-                "format": {
-                  "unit": "decimal"
-                },
-                "min": 0
-              },
-              "visual": {
-                "display": "bar",
-                "lineWidth": 1,
-                "areaOpacity": 0.8,
-                "connectNulls": false
-              }
-            }
-          },
-          "queries": [
-            {
-              "kind": "TimeSeriesQuery",
-              "spec": {
-                "plugin": {
-                  "kind": "PrometheusTimeSeriesQuery",
-                  "spec": {
-                    "datasource": {
-                      "kind": "PrometheusDatasource",
-                      "name": "prometheus"
-                    },
-                    "query": "clamp_min(sum by (object_namespace) (delta(k8sgpt_number_of_results[1m])), 0) or on() vector(0)",
-                    "seriesNameFormat": "{{object_namespace}}"
-                  }
-                }
-              }
-            }
-          ]
-        }
-      },
-      "memory_growth": {
-        "kind": "Panel",
-        "spec": {
-          "display": {
-            "name": "Memory growth rate (per pod, 2m window)",
-            "description": "rate() of container_memory_working_set_bytes — the SLOPE of the memory line, in bytes/sec. The cleanest live signal of a slow leak: visible at any absolute memory level. Negative values during OOM cycles are kernel reclaim, not anomalies. Thresholds: yellow ≥ 100 KB/s (~6 MB/min), red ≥ 500 KB/s (~30 MB/min)."
+            "name": "PgBouncer connections",
+            "description": "Client connections active and waiting for a server connection, and server connections in use / idle, across both pooler pods (app database). Waiting clients mean the pool is exhausted or the primary is unreachable."
           },
           "plugin": {
             "kind": "TimeSeriesChart",
@@ -880,85 +2126,36 @@
               },
               "yAxis": {
                 "format": {
-                  "unit": "bytes/sec"
-                }
-              },
-              "visual": {
-                "display": "line",
-                "lineWidth": 2,
-                "areaOpacity": 0.2,
-                "connectNulls": true
-              },
-              "thresholds": {
-                "defaultColor": "#73bf69",
-                "steps": [
-                  {
-                    "value": 100000,
-                    "color": "#fade2a"
-                  },
-                  {
-                    "value": 500000,
-                    "color": "#f2495c"
-                  }
-                ]
-              }
-            }
-          },
-          "queries": [
-            {
-              "kind": "TimeSeriesQuery",
-              "spec": {
-                "plugin": {
-                  "kind": "PrometheusTimeSeriesQuery",
-                  "spec": {
-                    "datasource": {
-                      "kind": "PrometheusDatasource",
-                      "name": "prometheus"
-                    },
-                    "query": "topk(6, (deriv(sum by (namespace, pod, container) (container_memory_working_set_bytes{namespace=\"demo-apps\", container!=\"\", container!=\"POD\"})[2m:15s]) and on (namespace, pod) (kube_pod_status_phase{namespace=\"demo-apps\", phase=\"Running\"} == 1))) or on() vector(0)",
-                    "seriesNameFormat": "{{container}} @ {{pod}}"
-                  }
-                }
-              }
-            }
-          ]
-        }
-      },
-      "llm_calls": {
-        "kind": "Panel",
-        "spec": {
-          "display": {
-            "name": "LLM calls — errors + latency",
-            "description": "Two correlated signals for the K8sGPT → LLM path, on a shared time axis:\n• Errors (left Y-axis, ops/sec) — failed LLM calls and reconcile errors averaged over 5m. Spikes during rate-limiting, auth failures, or network issues to the provider.\n• Avg latency (right Y-axis, seconds) — mean reconcile duration from controller_runtime_reconcile_time_seconds. The LLM round-trip dominates this, so it's effectively the LLM call latency. Healthy is a few seconds or less on a small hosted model; climbing latency without errors usually means the model is throttled but still serving.\nWatching both together reveals the failure mode: errors spike + latency steady = hard rejection (429/auth); latency climbs first then errors = the LLM is dying slowly."
-          },
-          "plugin": {
-            "kind": "TimeSeriesChart",
-            "spec": {
-              "legend": {
-                "position": "bottom",
-                "mode": "list"
-              },
-              "yAxis": {
-                "format": {
-                  "unit": "ops/sec"
+                  "unit": "decimal"
                 },
                 "min": 0
               },
               "visual": {
                 "display": "line",
                 "lineWidth": 2,
-                "areaOpacity": 0.2,
-                "connectNulls": true
+                "areaOpacity": 0.05,
+                "connectNulls": false
               },
               "querySettings": [
                 {
+                  "queryIndex": 0,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#5794f2"
+                },
+                {
+                  "queryIndex": 1,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#f2495c"
+                },
+                {
                   "queryIndex": 2,
                   "colorMode": "fixed-single",
-                  "colorValue": "#5794f2",
-                  "lineStyle": "dashed",
-                  "format": {
-                    "unit": "seconds"
-                  }
+                  "colorValue": "#73bf69"
+                },
+                {
+                  "queryIndex": 3,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#8e8e8e"
                 }
               ]
             }
@@ -974,8 +2171,8 @@
                       "kind": "PrometheusDatasource",
                       "name": "prometheus"
                     },
-                    "query": "(rate(k8sgpt_number_of_failed_backend_ai_calls[5m])) or on() vector(0)",
-                    "seriesNameFormat": "failed / sec ({{backend}})"
+                    "query": "sum(cnpg_pgbouncer_pools_cl_active{namespace=\"demo-apps\", pod=~\"sports-store-db-pooler-.*\", database=\"app\"})",
+                    "seriesNameFormat": "clients active"
                   }
                 }
               }
@@ -990,8 +2187,8 @@
                       "kind": "PrometheusDatasource",
                       "name": "prometheus"
                     },
-                    "query": "(rate(k8sgpt_reconcile_error_count[5m])) or on() vector(0)",
-                    "seriesNameFormat": "reconcile errors / sec"
+                    "query": "sum(cnpg_pgbouncer_pools_cl_waiting{namespace=\"demo-apps\", pod=~\"sports-store-db-pooler-.*\", database=\"app\"})",
+                    "seriesNameFormat": "clients waiting"
                   }
                 }
               }
@@ -1006,8 +2203,24 @@
                       "kind": "PrometheusDatasource",
                       "name": "prometheus"
                     },
-                    "query": "(sum(rate(controller_runtime_reconcile_time_seconds_sum{controller=\"k8sgpt\"}[5m])) / clamp_min(sum(rate(controller_runtime_reconcile_time_seconds_count{controller=\"k8sgpt\"}[5m])), 0.001)) or on() vector(0)",
-                    "seriesNameFormat": "avg latency"
+                    "query": "sum(cnpg_pgbouncer_pools_sv_active{namespace=\"demo-apps\", pod=~\"sports-store-db-pooler-.*\", database=\"app\"})",
+                    "seriesNameFormat": "servers active"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "sum(cnpg_pgbouncer_pools_sv_idle{namespace=\"demo-apps\", pod=~\"sports-store-db-pooler-.*\", database=\"app\"})",
+                    "seriesNameFormat": "servers idle"
                   }
                 }
               }
@@ -1015,89 +2228,57 @@
           ]
         }
       },
-      "fault_states": {
+      "app_pool": {
         "kind": "Panel",
         "spec": {
           "display": {
-            "name": "Active fault states",
-            "description": "Containers in demo-apps currently in a waiting state (CrashLoopBackOff / ImagePullBackOff / ErrImagePull / ContainerCreating). When the cluster is healthy it shows a single \"✓ All containers running\" row (a fallback series the query adds only when nothing is waiting) — that's the goal state. During a fault the table populates with one row per affected pod, color-coded by reason. These are exactly the events K8sGPT's Pod analyzer flags."
+            "name": "App DB connection pool",
+            "description": "The app's pgx pool, summed over app pods: connections checked out, idle, and the maximum. Acquires that had to wait for a free connection are a saturation warning."
           },
           "plugin": {
-            "kind": "Table",
+            "kind": "TimeSeriesChart",
             "spec": {
-              "density": "compact",
-              "defaultColumnHidden": true,
-              "columnSettings": [
+              "legend": {
+                "position": "right",
+                "mode": "table",
+                "size": "medium",
+                "values": [
+                  "last-number",
+                  "max"
+                ]
+              },
+              "yAxis": {
+                "format": {
+                  "unit": "decimal"
+                },
+                "min": 0
+              },
+              "visual": {
+                "display": "line",
+                "lineWidth": 2,
+                "areaOpacity": 0.05,
+                "connectNulls": false
+              },
+              "querySettings": [
                 {
-                  "name": "pod",
-                  "header": "Pod",
-                  "align": "left",
-                  "width": 200,
-                  "cellSettings": [
-                    {
-                      "condition": {
-                        "kind": "Value",
-                        "spec": {
-                          "value": "all-running"
-                        }
-                      },
-                      "text": "✓ All containers running",
-                      "textColor": "#73bf69"
-                    }
-                  ]
+                  "queryIndex": 0,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#5794f2"
                 },
                 {
-                  "name": "container",
-                  "header": "Container",
-                  "align": "left",
-                  "width": 110
+                  "queryIndex": 1,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#8e8e8e"
                 },
                 {
-                  "name": "reason",
-                  "header": "Reason",
-                  "align": "left",
-                  "cellSettings": [
-                    {
-                      "condition": {
-                        "kind": "Value",
-                        "spec": {
-                          "value": "CrashLoopBackOff"
-                        }
-                      },
-                      "text": "🔴 CrashLoopBackOff",
-                      "textColor": "#f2495c"
-                    },
-                    {
-                      "condition": {
-                        "kind": "Value",
-                        "spec": {
-                          "value": "ImagePullBackOff"
-                        }
-                      },
-                      "text": "🔴 ImagePullBackOff",
-                      "textColor": "#f2495c"
-                    },
-                    {
-                      "condition": {
-                        "kind": "Value",
-                        "spec": {
-                          "value": "ErrImagePull"
-                        }
-                      },
-                      "text": "🔴 ErrImagePull",
-                      "textColor": "#f2495c"
-                    },
-                    {
-                      "condition": {
-                        "kind": "Value",
-                        "spec": {
-                          "value": "ContainerCreating"
-                        }
-                      },
-                      "text": "🟡 ContainerCreating",
-                      "textColor": "#fade2a"
-                    }
-                  ]
+                  "queryIndex": 2,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#f2495c"
+                },
+                {
+                  "queryIndex": 3,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#ff9830"
                 }
               ]
             }
@@ -1113,8 +2294,56 @@
                       "kind": "PrometheusDatasource",
                       "name": "prometheus"
                     },
-                    "query": "(kube_pod_container_status_waiting_reason{namespace=\"demo-apps\"} == 1) or on() label_replace(vector(0), \"pod\", \"all-running\", \"\", \"\")",
-                    "instant": true
+                    "query": "sum(sports_store_db_pool_acquired_connections{namespace=\"demo-apps\", job=\"sports-store\"})",
+                    "seriesNameFormat": "acquired"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "sum(sports_store_db_pool_idle_connections{namespace=\"demo-apps\", job=\"sports-store\"})",
+                    "seriesNameFormat": "idle"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "sum(sports_store_db_pool_max_connections{namespace=\"demo-apps\", job=\"sports-store\"})",
+                    "seriesNameFormat": "max"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "sum(rate(sports_store_db_pool_empty_acquires_total{namespace=\"demo-apps\", job=\"sports-store\"}[1m]))",
+                    "seriesNameFormat": "waited acquires/s"
                   }
                 }
               }
@@ -1122,50 +2351,42 @@
           ]
         }
       },
-      "diagnoses": {
+      "orders": {
         "kind": "Panel",
         "spec": {
           "display": {
-            "name": "K8sGPT diagnoses by Kind",
-            "description": "Currently-active K8sGPT Result CRDs grouped by the Kubernetes Kind that triggered them (Pod, Service, Deployment, etc.). When the cluster is healthy this shows only the Slack sink row (or No data without Slack). During a fault each row is one K8sGPT finding (with an AI explanation when an LLM is configured). Refreshes from k8sgpt_number_of_results_by_type emitted by the operator."
+            "name": "Orders & checkout failures — per minute",
+            "description": "Business signal: orders placed per minute, and checkouts that failed, by reason. out_of_stock and invalid_input are expected; error means the database call failed."
           },
           "plugin": {
-            "kind": "Table",
+            "kind": "TimeSeriesChart",
             "spec": {
-              "density": "compact",
-              "defaultColumnHidden": true,
-              "columnSettings": [
-                {
-                  "name": "kind",
-                  "header": "Kind",
-                  "align": "left"
+              "legend": {
+                "position": "right",
+                "mode": "table",
+                "size": "medium",
+                "values": [
+                  "last-number",
+                  "max"
+                ]
+              },
+              "yAxis": {
+                "format": {
+                  "unit": "decimal"
                 },
+                "min": 0
+              },
+              "visual": {
+                "display": "line",
+                "lineWidth": 2,
+                "areaOpacity": 0.1,
+                "connectNulls": false
+              },
+              "querySettings": [
                 {
-                  "name": "name",
-                  "header": "Resource",
-                  "align": "left"
-                },
-                {
-                  "name": "object_namespace",
-                  "header": "Namespace",
-                  "align": "left"
-                },
-                {
-                  "name": "value",
-                  "header": "Count / status",
-                  "align": "left",
-                  "cellSettings": [
-                    {
-                      "condition": {
-                        "kind": "Value",
-                        "spec": {
-                          "value": "0"
-                        }
-                      },
-                      "text": "✗ unreachable",
-                      "textColor": "#f2495c"
-                    }
-                  ]
+                  "queryIndex": 0,
+                  "colorMode": "fixed-single",
+                  "colorValue": "#73bf69"
                 }
               ]
             }
@@ -1181,8 +2402,24 @@
                       "kind": "PrometheusDatasource",
                       "name": "prometheus"
                     },
-                    "query": "(k8sgpt_number_of_results_by_type or label_replace(label_replace(label_replace(slack_webhook_up{webhook=\"incidents-demo\"}, \"kind\", \"Slack sink\", \"webhook\", \".*\"), \"name\", \"incidents-demo (webhook)\", \"webhook\", \".*\"), \"object_namespace\", \"—\", \"webhook\", \".*\"))",
-                    "instant": true
+                    "query": "sum(rate(sports_store_orders_total{namespace=\"demo-apps\", job=\"sports-store\"}[2m])) * 60",
+                    "seriesNameFormat": "orders"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "datasource": {
+                      "kind": "PrometheusDatasource",
+                      "name": "prometheus"
+                    },
+                    "query": "sum by (reason) (rate(sports_store_checkout_failures_total{namespace=\"demo-apps\", job=\"sports-store\"}[2m])) * 60",
+                    "seriesNameFormat": "failed: {{reason}}"
                   }
                 }
               }
@@ -1190,36 +2427,37 @@
           ]
         }
       },
-      "agent_health": {
+      "routes": {
         "kind": "Panel",
         "spec": {
           "display": {
-            "name": "K8sGPT agent — Health",
-            "description": "Composite 0-100 score for the K8sGPT agent. 100 = no errors. Subtracts 30 per active error mode (failed AI calls / reconcile errors) when either exceeds 0.1/s averaged over 5 minutes. The agent's own watchdog — separate from the cluster's health."
+            "name": "Requests by route — req/s",
+            "description": "Request rate per route pattern (chi), excluding probes and scrapes. unmatched = requests to pages that don't exist (404)."
           },
           "plugin": {
-            "kind": "StatChart",
+            "kind": "TimeSeriesChart",
             "spec": {
-              "calculation": "last-number",
-              "format": {
-                "unit": "decimal"
-              },
-              "colorMode": "background_solid",
-              "legendMode": "off",
-              "thresholds": {
-                "defaultColor": "#f2495c",
-                "steps": [
-                  {
-                    "value": 50,
-                    "color": "#fade2a"
-                  },
-                  {
-                    "value": 80,
-                    "color": "#73bf69"
-                  }
+              "legend": {
+                "position": "right",
+                "mode": "table",
+                "size": "medium",
+                "values": [
+                  "last-number",
+                  "mean"
                 ]
               },
-              "sparkline": {}
+              "yAxis": {
+                "format": {
+                  "unit": "requests/sec"
+                },
+                "min": 0
+              },
+              "visual": {
+                "display": "line",
+                "lineWidth": 2,
+                "areaOpacity": 0.05,
+                "connectNulls": false
+              }
             }
           },
           "queries": [
@@ -1233,220 +2471,8 @@
                       "kind": "PrometheusDatasource",
                       "name": "prometheus"
                     },
-                    "query": "sum(clamp_min(100 - 30 * ((rate(k8sgpt_number_of_failed_backend_ai_calls[5m]) > bool 0.1) or vector(0)) - 30 * ((rate(k8sgpt_reconcile_error_count[5m]) > bool 0.1) or vector(0)), 0))",
-                    "seriesNameFormat": "Health"
-                  }
-                }
-              }
-            }
-          ]
-        }
-      },
-      "agent_reconciles": {
-        "kind": "Panel",
-        "spec": {
-          "display": {
-            "name": "K8sGPT agent — Reconciles/s",
-            "description": "Throughput. A 'reconcile' is one iteration of the K8sGPT controller's main work loop — it wakes up when a watched resource changes (or on a periodic tick), scans the cluster, calls the LLM (when configured), writes Result CRDs, and posts to Slack (when configured). This is the rate of those iterations per second. K8sGPT's controller-runtime default re-sync is ~10 minutes, so 0 in a 5-minute window during idle is normal (shown as blue, not red). Only worry if it's still 0 during an active fault. Source: controller_runtime_reconcile_total{controller=\"k8sgpt\"}."
-          },
-          "plugin": {
-            "kind": "StatChart",
-            "spec": {
-              "calculation": "last-number",
-              "format": {
-                "unit": "ops/sec",
-                "decimalPlaces": 2
-              },
-              "colorMode": "background_solid",
-              "legendMode": "off",
-              "thresholds": {
-                "defaultColor": "#5794f2",
-                "steps": [
-                  {
-                    "value": 0.001,
-                    "color": "#73bf69"
-                  }
-                ]
-              },
-              "sparkline": {}
-            }
-          },
-          "queries": [
-            {
-              "kind": "TimeSeriesQuery",
-              "spec": {
-                "plugin": {
-                  "kind": "PrometheusTimeSeriesQuery",
-                  "spec": {
-                    "datasource": {
-                      "kind": "PrometheusDatasource",
-                      "name": "prometheus"
-                    },
-                    "query": "(sum(rate(controller_runtime_reconcile_total{controller=\"k8sgpt\"}[5m]))) or on() vector(0)",
-                    "seriesNameFormat": "Reconciles/s"
-                  }
-                }
-              }
-            }
-          ]
-        }
-      },
-      "agent_latency": {
-        "kind": "Panel",
-        "spec": {
-          "display": {
-            "name": "K8sGPT agent — Avg latency",
-            "description": "Latency. Average duration of a single reconcile, in seconds. Mostly dominated by the LLM round-trip — slow LLM = climbing latency here. Healthy is a few seconds or less on a small hosted model; far longer usually means the provider is rate-limiting or the model is overloaded. 0 during idle just means no recent reconciles to measure (shown as blue, not green — green would imply 'fast', but there's nothing to be fast at). Source: controller_runtime_reconcile_time_seconds_sum / count."
-          },
-          "plugin": {
-            "kind": "StatChart",
-            "spec": {
-              "calculation": "last-number",
-              "format": {
-                "unit": "seconds",
-                "decimalPlaces": 2
-              },
-              "colorMode": "background_solid",
-              "legendMode": "off",
-              "thresholds": {
-                "defaultColor": "#5794f2",
-                "steps": [
-                  {
-                    "value": 0.001,
-                    "color": "#73bf69"
-                  },
-                  {
-                    "value": 0.5,
-                    "color": "#fade2a"
-                  },
-                  {
-                    "value": 2,
-                    "color": "#f2495c"
-                  }
-                ]
-              },
-              "sparkline": {}
-            }
-          },
-          "queries": [
-            {
-              "kind": "TimeSeriesQuery",
-              "spec": {
-                "plugin": {
-                  "kind": "PrometheusTimeSeriesQuery",
-                  "spec": {
-                    "datasource": {
-                      "kind": "PrometheusDatasource",
-                      "name": "prometheus"
-                    },
-                    "query": "(sum(rate(controller_runtime_reconcile_time_seconds_sum{controller=\"k8sgpt\"}[5m])) / clamp_min(sum(rate(controller_runtime_reconcile_time_seconds_count{controller=\"k8sgpt\"}[5m])), 0.001)) or on() vector(0)",
-                    "seriesNameFormat": "Avg latency"
-                  }
-                }
-              }
-            }
-          ]
-        }
-      },
-      "agent_errors": {
-        "kind": "Panel",
-        "spec": {
-          "display": {
-            "name": "K8sGPT agent — Errors/s",
-            "description": "Errors. Combined rate of two failure types per second: failed LLM calls (k8sgpt_number_of_failed_backend_ai_calls — rate limits, auth issues, network drops) AND controller reconcile errors (k8sgpt_reconcile_error_count — anything the controller couldn't process). Both feed the Health composite. Spikes during quota burn."
-          },
-          "plugin": {
-            "kind": "StatChart",
-            "spec": {
-              "calculation": "last-number",
-              "format": {
-                "unit": "ops/sec",
-                "decimalPlaces": 3
-              },
-              "colorMode": "background_solid",
-              "legendMode": "off",
-              "thresholds": {
-                "defaultColor": "#73bf69",
-                "steps": [
-                  {
-                    "value": 0.05,
-                    "color": "#fade2a"
-                  },
-                  {
-                    "value": 0.2,
-                    "color": "#f2495c"
-                  }
-                ]
-              },
-              "sparkline": {}
-            }
-          },
-          "queries": [
-            {
-              "kind": "TimeSeriesQuery",
-              "spec": {
-                "plugin": {
-                  "kind": "PrometheusTimeSeriesQuery",
-                  "spec": {
-                    "datasource": {
-                      "kind": "PrometheusDatasource",
-                      "name": "prometheus"
-                    },
-                    "query": "(sum(rate(k8sgpt_number_of_failed_backend_ai_calls[5m])) + sum(rate(k8sgpt_reconcile_error_count[5m]))) or on() vector(0)",
-                    "seriesNameFormat": "Errors/s"
-                  }
-                }
-              }
-            }
-          ]
-        }
-      },
-      "agent_saturation": {
-        "kind": "Panel",
-        "spec": {
-          "display": {
-            "name": "K8sGPT agent — Saturation",
-            "description": "Saturation. Percentage of the controller's worker pool currently busy: active_workers / max_concurrent_reconciles × 100. K8sGPT defaults to max=1 worker, so this is 0% idle or 100% busy. Holds at 100% while an LLM call is in flight — sustained 100% means slow LLM is bottlenecking throughput even if errors are low."
-          },
-          "plugin": {
-            "kind": "StatChart",
-            "spec": {
-              "calculation": "last-number",
-              "format": {
-                "unit": "percent",
-                "decimalPlaces": 0
-              },
-              "colorMode": "background_solid",
-              "legendMode": "off",
-              "thresholds": {
-                "defaultColor": "#73bf69",
-                "steps": [
-                  {
-                    "value": 70,
-                    "color": "#fade2a"
-                  },
-                  {
-                    "value": 95,
-                    "color": "#f2495c"
-                  }
-                ]
-              },
-              "sparkline": {}
-            }
-          },
-          "queries": [
-            {
-              "kind": "TimeSeriesQuery",
-              "spec": {
-                "plugin": {
-                  "kind": "PrometheusTimeSeriesQuery",
-                  "spec": {
-                    "datasource": {
-                      "kind": "PrometheusDatasource",
-                      "name": "prometheus"
-                    },
-                    "query": "((sum(controller_runtime_active_workers{controller=\"k8sgpt\"}) / clamp_min(sum(controller_runtime_max_concurrent_reconciles{controller=\"k8sgpt\"}), 1)) * 100) or on() vector(0)",
-                    "seriesNameFormat": "Saturation"
+                    "query": "sum by (route) (rate(sports_store_http_requests_total{namespace=\"demo-apps\", job=\"sports-store\", route!~\"/metrics|/livez|/healthz\"}[1m]))",
+                    "seriesNameFormat": "{{route}}"
                   }
                 }
               }
@@ -1459,6 +2485,12 @@
       {
         "kind": "Grid",
         "spec": {
+          "display": {
+            "title": "Overview",
+            "collapse": {
+              "open": true
+            }
+          },
           "items": [
             {
               "x": 0,
@@ -1472,37 +2504,73 @@
             {
               "x": 0,
               "y": 7,
-              "width": 6,
+              "width": 3,
               "height": 4,
               "content": {
-                "$ref": "#/spec/panels/apps_healthy"
+                "$ref": "#/spec/panels/app_ready"
+              }
+            },
+            {
+              "x": 3,
+              "y": 7,
+              "width": 3,
+              "height": 4,
+              "content": {
+                "$ref": "#/spec/panels/catalog_ready"
               }
             },
             {
               "x": 6,
               "y": 7,
-              "width": 6,
+              "width": 3,
               "height": 4,
               "content": {
-                "$ref": "#/spec/panels/crashloop"
+                "$ref": "#/spec/panels/cache_up"
+              }
+            },
+            {
+              "x": 9,
+              "y": 7,
+              "width": 3,
+              "height": 4,
+              "content": {
+                "$ref": "#/spec/panels/db_up"
               }
             },
             {
               "x": 12,
               "y": 7,
-              "width": 6,
+              "width": 3,
               "height": 4,
               "content": {
-                "$ref": "#/spec/panels/oomkills"
+                "$ref": "#/spec/panels/replicas_streaming"
+              }
+            },
+            {
+              "x": 15,
+              "y": 7,
+              "width": 3,
+              "height": 4,
+              "content": {
+                "$ref": "#/spec/panels/repl_lag"
               }
             },
             {
               "x": 18,
               "y": 7,
-              "width": 6,
+              "width": 3,
               "height": 4,
               "content": {
-                "$ref": "#/spec/panels/restarts"
+                "$ref": "#/spec/panels/failovers"
+              }
+            },
+            {
+              "x": 21,
+              "y": 7,
+              "width": 3,
+              "height": 4,
+              "content": {
+                "$ref": "#/spec/panels/alerts"
               }
             },
             {
@@ -1513,158 +2581,304 @@
               "content": {
                 "$ref": "#/spec/panels/health_score"
               }
-            },
+            }
+          ]
+        }
+      },
+      {
+        "kind": "Grid",
+        "spec": {
+          "display": {
+            "title": "App — golden signals",
+            "collapse": {
+              "open": true
+            }
+          },
+          "items": [
             {
               "x": 0,
-              "y": 15,
+              "y": 0,
               "width": 6,
-              "height": 9,
+              "height": 8,
               "content": {
-                "$ref": "#/spec/panels/throughput"
+                "$ref": "#/spec/panels/app_latency"
               }
             },
             {
               "x": 6,
-              "y": 15,
+              "y": 0,
               "width": 6,
-              "height": 9,
+              "height": 8,
               "content": {
-                "$ref": "#/spec/panels/latency"
+                "$ref": "#/spec/panels/app_throughput"
               }
             },
             {
               "x": 12,
-              "y": 15,
+              "y": 0,
               "width": 6,
-              "height": 9,
+              "height": 8,
               "content": {
-                "$ref": "#/spec/panels/errors"
+                "$ref": "#/spec/panels/app_errors"
               }
             },
             {
               "x": 18,
-              "y": 15,
+              "y": 0,
               "width": 6,
-              "height": 9,
-              "content": {
-                "$ref": "#/spec/panels/saturation"
-              }
-            },
-            {
-              "x": 0,
-              "y": 24,
-              "width": 12,
               "height": 8,
               "content": {
-                "$ref": "#/spec/panels/restart_rate"
+                "$ref": "#/spec/panels/app_saturation"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "kind": "Grid",
+        "spec": {
+          "display": {
+            "title": "Pods & memory",
+            "collapse": {
+              "open": true
+            }
+          },
+          "items": [
+            {
+              "x": 0,
+              "y": 0,
+              "width": 12,
+              "height": 4,
+              "content": {
+                "$ref": "#/spec/panels/oomkills"
               }
             },
             {
               "x": 12,
-              "y": 24,
+              "y": 0,
+              "width": 12,
+              "height": 4,
+              "content": {
+                "$ref": "#/spec/panels/crashloop"
+              }
+            },
+            {
+              "x": 0,
+              "y": 4,
               "width": 12,
               "height": 8,
               "content": {
-                "$ref": "#/spec/panels/restart_events"
+                "$ref": "#/spec/panels/app_memory"
               }
             },
             {
-              "x": 0,
-              "y": 32,
-              "width": 16,
-              "height": 10,
-              "content": {
-                "$ref": "#/spec/panels/restarts_over_time"
-              }
-            },
-            {
-              "x": 16,
-              "y": 32,
-              "width": 8,
-              "height": 5,
-              "content": {
-                "$ref": "#/spec/panels/fault_states"
-              }
-            },
-            {
-              "x": 16,
-              "y": 37,
-              "width": 8,
-              "height": 5,
-              "content": {
-                "$ref": "#/spec/panels/detections"
-              }
-            },
-            {
-              "x": 0,
-              "y": 42,
-              "width": 24,
+              "x": 12,
+              "y": 4,
+              "width": 12,
               "height": 8,
               "content": {
-                "$ref": "#/spec/panels/memory_growth"
+                "$ref": "#/spec/panels/app_restarts"
               }
-            },
+            }
+          ]
+        }
+      },
+      {
+        "kind": "Grid",
+        "spec": {
+          "display": {
+            "title": "Catalog & cache",
+            "collapse": {
+              "open": true
+            }
+          },
+          "items": [
             {
               "x": 0,
-              "y": 50,
+              "y": 0,
               "width": 8,
-              "height": 8,
+              "height": 4,
               "content": {
-                "$ref": "#/spec/panels/diagnoses"
+                "$ref": "#/spec/panels/cat_hit_ratio"
               }
             },
             {
               "x": 8,
-              "y": 50,
+              "y": 0,
               "width": 8,
-              "height": 8,
+              "height": 4,
               "content": {
-                "$ref": "#/spec/panels/llm_calls"
+                "$ref": "#/spec/panels/cat_delay"
               }
             },
             {
               "x": 16,
-              "y": 50,
+              "y": 0,
               "width": 8,
-              "height": 8,
+              "height": 4,
               "content": {
-                "$ref": "#/spec/panels/agent_health"
+                "$ref": "#/spec/panels/cat_db_reads"
               }
             },
             {
               "x": 0,
-              "y": 58,
+              "y": 4,
               "width": 6,
-              "height": 4,
+              "height": 8,
               "content": {
-                "$ref": "#/spec/panels/agent_reconciles"
+                "$ref": "#/spec/panels/cat_latency"
               }
             },
             {
               "x": 6,
-              "y": 58,
+              "y": 4,
               "width": 6,
-              "height": 4,
+              "height": 8,
               "content": {
-                "$ref": "#/spec/panels/agent_latency"
+                "$ref": "#/spec/panels/cat_throughput"
               }
             },
             {
               "x": 12,
-              "y": 58,
+              "y": 4,
               "width": 6,
-              "height": 4,
+              "height": 8,
               "content": {
-                "$ref": "#/spec/panels/agent_errors"
+                "$ref": "#/spec/panels/cat_errors"
               }
             },
             {
               "x": 18,
-              "y": 58,
+              "y": 4,
               "width": 6,
-              "height": 4,
+              "height": 8,
               "content": {
-                "$ref": "#/spec/panels/agent_saturation"
+                "$ref": "#/spec/panels/cat_saturation"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "kind": "Grid",
+        "spec": {
+          "display": {
+            "title": "Postgres — golden signals",
+            "collapse": {
+              "open": true
+            }
+          },
+          "items": [
+            {
+              "x": 0,
+              "y": 0,
+              "width": 6,
+              "height": 8,
+              "content": {
+                "$ref": "#/spec/panels/db_latency"
+              }
+            },
+            {
+              "x": 6,
+              "y": 0,
+              "width": 6,
+              "height": 8,
+              "content": {
+                "$ref": "#/spec/panels/db_throughput"
+              }
+            },
+            {
+              "x": 12,
+              "y": 0,
+              "width": 6,
+              "height": 8,
+              "content": {
+                "$ref": "#/spec/panels/db_errors"
+              }
+            },
+            {
+              "x": 18,
+              "y": 0,
+              "width": 6,
+              "height": 8,
+              "content": {
+                "$ref": "#/spec/panels/db_saturation"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "kind": "Grid",
+        "spec": {
+          "display": {
+            "title": "Details",
+            "collapse": {
+              "open": true
+            }
+          },
+          "items": [
+            {
+              "x": 0,
+              "y": 0,
+              "width": 6,
+              "height": 8,
+              "content": {
+                "$ref": "#/spec/panels/roles"
+              }
+            },
+            {
+              "x": 6,
+              "y": 0,
+              "width": 9,
+              "height": 8,
+              "content": {
+                "$ref": "#/spec/panels/primary_timeline"
+              }
+            },
+            {
+              "x": 15,
+              "y": 0,
+              "width": 9,
+              "height": 8,
+              "content": {
+                "$ref": "#/spec/panels/lag"
+              }
+            },
+            {
+              "x": 0,
+              "y": 8,
+              "width": 12,
+              "height": 8,
+              "content": {
+                "$ref": "#/spec/panels/pooler"
+              }
+            },
+            {
+              "x": 12,
+              "y": 8,
+              "width": 12,
+              "height": 8,
+              "content": {
+                "$ref": "#/spec/panels/app_pool"
+              }
+            },
+            {
+              "x": 0,
+              "y": 16,
+              "width": 12,
+              "height": 8,
+              "content": {
+                "$ref": "#/spec/panels/orders"
+              }
+            },
+            {
+              "x": 12,
+              "y": 16,
+              "width": 12,
+              "height": 8,
+              "content": {
+                "$ref": "#/spec/panels/routes"
               }
             }
           ]

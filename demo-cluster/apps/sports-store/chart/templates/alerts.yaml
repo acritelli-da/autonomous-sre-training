@@ -1,0 +1,70 @@
+{{- if and .Values.monitoring.enabled .Values.monitoring.alerts.enabled (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/PrometheusRule") }}
+{{- $full := include "sports-store.fullname" . }}
+{{- /* The web app's and the catalog service's containers. The pod pattern
+       leaves out loadgen pods and anything else in the namespace. */}}
+{{- $sel := printf "namespace=%q, container=~\"web|catalog\", pod=~\"%s-(catalog-)?[a-z0-9]+-[a-z0-9]+\"" .Release.Namespace $full }}
+{{- $by := "namespace, pod, container" }}
+{{- $usage := printf "max by (%s) (container_memory_working_set_bytes{%s})" $by $sel }}
+{{- $limit := printf "max by (%s) (kube_pod_container_resource_limits{%s, resource=\"memory\"})" $by $sel }}
+# Alerts for the web app's and catalog service's containers: memory and
+# crashes. Prometheus evaluates them every 5s; they show on its /alerts page
+# and in the dashboard's "Firing alerts" tile. (CNPG's chart ships the
+# Postgres alerts.)
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ $full }}
+  labels:
+    {{- include "sports-store.labels" . | nindent 4 }}
+spec:
+  groups:
+    - name: sports-store-containers
+      rules:
+        # Early warning for a slow leak: memory is climbing steadily and, at
+        # the rate of the last 3 minutes, will reach the limit within 10
+        # minutes. The usage floor keeps a freshly started container (whose
+        # memory always ramps up at first) from tripping it.
+        - alert: SportsStoreMemoryGrowing
+          expr: |
+            max by ({{ $by }}) (predict_linear(container_memory_working_set_bytes{ {{- $sel }}}[3m], 600))
+            > on ({{ $by }}) {{ $limit }}
+            and on ({{ $by }})
+            {{ $usage }} / on ({{ $by }}) {{ $limit }} > {{ .Values.monitoring.alerts.memoryGrowingMinRatio }}
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ "{{ $labels.container }}" }} in {{ "{{ $labels.pod }}" }} will run out of memory within 10 minutes"
+            description: "Memory of the {{ "{{ $labels.container }}" }} container in {{ "{{ $labels.namespace }}/{{ $labels.pod }}" }} has grown steadily for the last 3 minutes; at that rate it reaches its memory limit within 10 minutes."
+        - alert: SportsStoreMemoryNearLimit
+          expr: |
+            {{ $usage }} / on ({{ $by }}) {{ $limit }} > {{ .Values.monitoring.alerts.memoryNearLimitRatio }}
+          # No "for": cAdvisor reports memory every ~10-15s, so a fast leak
+          # spends only one or two samples above the threshold.
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ "{{ $labels.container }}" }} in {{ "{{ $labels.pod }}" }} is near its memory limit"
+            description: "The {{ "{{ $labels.container }}" }} container in {{ "{{ $labels.namespace }}/{{ $labels.pod }}" }} uses {{ "{{ $value | humanizePercentage }}" }} of its memory limit."
+        # Stays firing while the container keeps being OOMKilled at least
+        # every 10 minutes, so a crash loop is one alert (and one Slack post).
+        - alert: SportsStoreContainerOOMKilled
+          expr: |
+            sum by ({{ $by }}) (increase(kube_pod_container_status_restarts_total{ {{- $sel }}}[10m])) > 0
+            and on ({{ $by }})
+            max by ({{ $by }}) (kube_pod_container_status_last_terminated_reason{ {{- $sel }}, reason="OOMKilled"}) == 1
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ "{{ $labels.container }}" }} in {{ "{{ $labels.pod }}" }} was OOMKilled"
+            description: "The {{ "{{ $labels.container }}" }} container in {{ "{{ $labels.namespace }}/{{ $labels.pod }}" }} went over its memory limit and was killed by the kernel in the last 10 minutes."
+        - alert: SportsStorePodCrashLooping
+          expr: |
+            max by ({{ $by }}) (kube_pod_container_status_waiting_reason{ {{- $sel }}, reason="CrashLoopBackOff"}) == 1
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "{{ "{{ $labels.container }}" }} in {{ "{{ $labels.pod }}" }} is crash-looping"
+            description: "The {{ "{{ $labels.container }}" }} container in {{ "{{ $labels.namespace }}/{{ $labels.pod }}" }} keeps failing and is waiting in CrashLoopBackOff."
+{{- end }}
